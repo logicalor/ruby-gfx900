@@ -156,6 +156,12 @@ public:
     float * hcat() { return hcat_.as<float>(); }    // NMAX device rows for the caller to assemble pairs in
     // the K largest of each of nrows device rows (stride floats apart), nrows * K <= 512; ids / vals [row][K]
     void topk_rows(const float * src, int64_t stride, int nrows, int K, int32_t * ids, float * vals, int nv = 0);   // nv: logits a row (0: n_vocab)
+    // the logits ids[0 .. n) of the same rows, [row][n], in host memory: penalties (G9_PEN_MTP) need the window's tokens beside the top
+    // K, not whole rows. Queued: read them after the next topk_rows (it waits for the stream, of both cards on a row split)
+    // and before the next gather_rows. ids must be ones the row holds (an MTP row: below mtp_nlog()). null: not possible (no ids,
+    // more than GATHER, more than NMAX rows, no pinned memory); take the whole rows (row_to_host)
+    static constexpr int GATHER = 2048;
+    const float * gather_rows(const float * src, int64_t stride, int nrows, const int32_t * ids, int n);
 
     // ---- batched prefill (ruby): n tokens at n_past .. n_past + n - 1, committed, in chunks of pchunk() tokens
     // (GEMM matmuls). mtp_pairs: also run the MTP head over the (h_{j-1}, x_j) pairs (its KV cache) and leave the
@@ -174,7 +180,8 @@ public:
     // a row / tensor split (G9_SPLIT_CANCEL, default 1), where yield_fn is not called: at a chunk's start (not the first) rank
     // 0 asks split_stop() (cheap, no side effects). true: once rank 1 waits at the same start (every earlier chunk queued on
     // both cards), split_edge() runs on this thread; it may save a checkpoint (both cards' state is still) and what it
-    // throws stops the prefill on both ranks, n_past() the chunks done. Not called for the first chunk or image rows.
+    // throws stops the prefill on both ranks, n_past() the chunks done. Not called for the first chunk. On a tensor split an
+    // image's chunks ask too (prefill_embd): a stop there leaves part of its rows, pos_off() not moved, nothing to resume from.
     std::function<bool()> split_stop;
     std::function<void()> split_edge;
     const float * h_dec(int b) const { return (c_.qwen4 ? hbuf_ : xn_).as<float>() + (size_t) b * h_width(); }   // after decode / decode_batch, before any other call: column b's MTP h row
@@ -356,6 +363,7 @@ private:
     DevBuf tkv_, tki_;                     // top-K: per-block candidates (topk_to_host)
     float * tk_mapped_ = nullptr;          // device alias of tk_host_ for small synchronous results
     float * tk_host_ = nullptr;            // pinned: K values then K ids
+    float * ga_host_ = nullptr;            // gather_rows (pinned, made at its first call): GATHER ids, then NMAX rows of values
     DevBuf attn_part_;                     // split-K attention partials (k_attn_split)
     bool attn_old_ = false;                // G9_ATTN_OLD=1: the one-block-a-head kernel
     bool kvq8_ = false;                    // q8_0 KV rows (QwenOptions::kv_q8)

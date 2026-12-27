@@ -166,6 +166,28 @@ static __device__ __forceinline__ float q6k_blk_r(uint32_t (&w)[53], const int *
     }
     return d * sf;
 }
+// Q6_K gate / up: the 2048 columns are 8 ggml blocks, 4 v4 superblocks of 2 blocks (105 words a lane). They are dealt out a
+// block a wave, as Q4_K / Q5_K's superblocks of 256 columns are: block bk is half bk % 2 of superblock bk / 2, held in quads
+// 13 (bk % 2) .. + 12 and one more word. The second half starts at byte 210, 2 bytes into its first word: q6k_half_shift moves
+// it down, apart from the load, so that the load stays in flight until the words are used
+static __device__ __forceinline__ void q6k_half_words(const uint8_t * __restrict__ rg, int bk, int lane, uint32_t (&w)[53], bool tl) {
+    static_assert(Q4K<GGML_TYPE_Q6_K>::W == 105 && Q4K<GGML_TYPE_Q6_K>::G == 2, "a v4 Q6_K superblock is 2 blocks of 210 bytes");
+    const uint8_t * sb = rg + (size_t) (bk / 2) * 105 * 256;
+    const Q4G q4u4 * s = (const Q4G q4u4 *) (sb + (size_t) (bk % 2) * 13 * 1024) + lane;
+    // word 52 is the first of quad 13; word 104 is v4's tail word, after the 26 quads
+    const Q4G uint32_t * e = (const Q4G uint32_t *) (sb + (bk % 2 ? 26 * 1024 + 4 * lane : 13 * 1024 + 16 * lane));
+#pragma unroll
+    for (int q = 0; q < 13; ++q) {
+        const q4u4 v = tl ? s[q * 64] : __builtin_nontemporal_load(s + q * 64);
+        w[4 * q] = v.x; w[4 * q + 1] = v.y; w[4 * q + 2] = v.z; w[4 * q + 3] = v.w;
+    }
+    w[52] = tl ? *e : __builtin_nontemporal_load(e);
+}
+static __device__ __forceinline__ void q6k_half_shift(uint32_t (&w)[53], int bk) {
+    const uint32_t sh = 2u * (uint32_t) (bk % 2);   // 0 leaves every word as it is
+#pragma unroll
+    for (int q = 0; q < 53; ++q) w[q] = __builtin_amdgcn_alignbyte(q < 52 ? w[q + 1] : 0u, w[q], sh);
+}
 // FP32 rows whose low halves are all zero as BF16: row n is 4 x 64 uint4, a lane's values of two float4 steps in each. *bad |= 1
 // if a low half is set (the copy is not used then)
 __global__ void __launch_bounds__(64) k_bf16_pack(const float * W, const float * ws, int nr, uint4 * dst, int * bad) {
@@ -315,6 +337,19 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
                         uint32_t wv[17], wx[17];
                         v4_words_tl<17>(wg + (size_t) sb * 17 * 256, lane, wv, tl); v4_words_tl<17>(wu + (size_t) sb * 17 * 256, lane, wx, tl);
                         q8v4_dot(wv, yi + sb * 2 * 9, ag); q8v4_dot(wx, yi + sb * 2 * 9, au);
+                    }
+                } else if constexpr (TG == GGML_TYPE_Q6_K) {   // a block of 256 columns a wave, summed over the waves as in k_ffm
+                    static_assert(Q4_E / 256 == 8, "k_ffn: one Q6_K block a wave");
+                    const int eid = A.ids[z];
+                    const uint8_t * wg_b = A.Wg_p ? A.Wg_p[eid] + (size_t) (r - r0) * A.gr : A.Wg + (size_t) eid * A.gm + (size_t) r * A.gr;
+                    const uint8_t * wu_b = A.Wu_p ? A.Wu_p[eid] + (size_t) (r - r0) * A.gr : A.Wu + (size_t) eid * A.gm + (size_t) r * A.gr;
+#pragma unroll 1   // gate then up through the same code, as below
+                    for (int m2 = 0; m2 < 2; ++m2) {
+                        uint32_t w6[53];
+                        q6k_half_words(m2 ? wu_b : wg_b, wave, lane, w6, tl);
+                        q6k_half_shift(w6, wave);
+                        const float a = q6k_blk_r(w6, yi + wave * 8 * 9, ys16 + wave * 16);
+                        if (m2) au = a; else ag = a;
                     }
                 } else if constexpr (TG != GGML_TYPE_Q8_0) {
                     constexpr int W = Q4K<TG>::W, GG = Q4K<TG>::G;
@@ -763,7 +798,7 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
     const uint32_t cpf = g9_code_pf<FM == 1 ? 20 : FM == 2 ? 23 : 27>(b * 64 + tid);
     RS_TS0
     const int sw = __builtin_amdgcn_readfirstlane(wave), gw = b * 8 + sw;   // this wave's numbers in scalar registers
-    constexpr int WG = Q4K<TG>::W, WD = TD == GGML_TYPE_Q6_K ? 53 : Q4K<TD>::W, WS = FF / 128 * 17, WM = WD > WS ? WD : WS;
+    constexpr int WG = TG == GGML_TYPE_Q6_K ? 53 : Q4K<TG>::W, WD = TD == GGML_TYPE_Q6_K ? 53 : Q4K<TD>::W, WS = FF / 128 * 17, WM = WD > WS ? WD : WS;
     constexpr bool tl = FM > 2, two = G9_FFM_TWO && WG <= 36;   // tl: an expert may be in several chunks (plain loads); two: gate and up words held together
     const int nz = C * KX, NS = (C + FM - 1) / FM, r0 = A.card * 4;   // NS: the shared expert's chunks, before the routed ones
     const unsigned tok = gen;
@@ -950,10 +985,13 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
         auto ldg = [&](int i) {
             const int e = __builtin_amdgcn_readfirstlane(ce[i / 4 - NS]);
             const int rq = i % 4;
-            const uint8_t * wg_b = (A.Wg_p ? A.Wg_p[e] + (size_t) rq * A.gr : A.Wg + (size_t) e * A.gm + (size_t) (r0 + rq) * A.gr) + (size_t) sw * WG * 256;
-            const uint8_t * wu_b = (A.Wu_p ? A.Wu_p[e] + (size_t) rq * A.gr : A.Wu + (size_t) e * A.gm + (size_t) (r0 + rq) * A.gr) + (size_t) sw * WG * 256;
-            v4_words_tl<WG>(wg_b, lane, wa, tl);
-            if constexpr (two) v4_words_tl<WG>(wu_b, lane, wb, tl);
+            if constexpr (TG == GGML_TYPE_Q6_K) q6k_half_words(A.Wg_p ? A.Wg_p[e] + (size_t) rq * A.gr : A.Wg + (size_t) e * A.gm + (size_t) (r0 + rq) * A.gr, sw, lane, wa, tl);
+            else {
+                const uint8_t * wg_b = (A.Wg_p ? A.Wg_p[e] + (size_t) rq * A.gr : A.Wg + (size_t) e * A.gm + (size_t) (r0 + rq) * A.gr) + (size_t) sw * WG * 256;
+                const uint8_t * wu_b = (A.Wu_p ? A.Wu_p[e] + (size_t) rq * A.gr : A.Wu + (size_t) e * A.gm + (size_t) (r0 + rq) * A.gr) + (size_t) sw * WG * 256;
+                v4_words_tl<WG>(wg_b, lane, wa, tl);
+                if constexpr (two) v4_words_tl<WG>(wu_b, lane, wb, tl);
+            }
         };
         if (!sh0 && b < N) ldg(b);
 #pragma unroll 1
@@ -968,10 +1006,11 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
                 for (int q = 0; q < FM; ++q) ag[q] = au[q] = 0.0f;
             }
             if (i != b || !sh0) {
-                static_assert(Q4K<TG>::G == 1 && Q4_E / 256 == 8, "k_ffm: one gate / up superblock a wave");
+                static_assert((Q4K<TG>::G == 1 || TG == GGML_TYPE_Q6_K) && Q4_E / 256 == 8, "k_ffm: one gate / up superblock (Q6_K: one block) a wave");
 #pragma unroll 1
                 for (int m2 = 0; m2 < 2; ++m2) {
-                    fm_kq<TG, FM>(wa, yr, n, ag);
+                    if constexpr (TG == GGML_TYPE_Q6_K) { q6k_half_shift(wa, sw); fm_q6<FM>(wa, yr, n, ag); }
+                    else fm_kq<TG, FM>(wa, yr, n, ag);
 #pragma unroll
                     for (int q = 0; q < FM; ++q) { const float x_ = ag[q]; ag[q] = au[q]; au[q] = x_; }
                     if (m2 == 0) {
@@ -980,8 +1019,9 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
                             for (int k = 0; k < WG; ++k) wa[k] = wb[k];
                         } else {
                             const int e = __builtin_amdgcn_readfirstlane(ce[ci - NS]);
-                            const uint8_t * wu_b = (A.Wu_p ? A.Wu_p[e] + (size_t) rq * A.gr : A.Wu + (size_t) e * A.gm + (size_t) (r0 + rq) * A.gr) + (size_t) sw * WG * 256;
-                            v4_words_tl<WG>(wu_b, lane, wa, tl);
+                            const uint8_t * wu_b = (A.Wu_p ? A.Wu_p[e] + (size_t) rq * A.gr : A.Wu + (size_t) e * A.gm + (size_t) (r0 + rq) * A.gr);
+                            if constexpr (TG == GGML_TYPE_Q6_K) q6k_half_words(wu_b, sw, lane, wa, tl);
+                            else v4_words_tl<WG>(wu_b + (size_t) sw * WG * 256, lane, wa, tl);
                         }
                     }
                 }
@@ -1189,7 +1229,8 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
                 : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q5_K ? rs::k_ffn<GGML_TYPE_Q4_K, GGML_TYPE_Q5_K>
                 : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q6_K ? rs::k_ffn<GGML_TYPE_Q4_K, GGML_TYPE_Q6_K>
                 : tg == GGML_TYPE_Q5_K && td == GGML_TYPE_Q5_K ? rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q5_K>
-                : tg == GGML_TYPE_Q5_K && td == GGML_TYPE_Q6_K ? rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K> : nullptr;
+                : tg == GGML_TYPE_Q5_K && td == GGML_TYPE_Q6_K ? rs::k_ffn<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K>
+                : tg == GGML_TYPE_Q6_K && td == GGML_TYPE_Q6_K ? rs::k_ffn<GGML_TYPE_Q6_K, GGML_TYPE_Q6_K> : nullptr;
     if (!kern) return false;
     const float * x = xn_.as<float>();
     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, nt, st_); q8_src_ = x; }
@@ -1260,7 +1301,8 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
                  : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q5_K ? G9_FFM_K(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K)
                  : tg == GGML_TYPE_Q4_K && td == GGML_TYPE_Q6_K ? G9_FFM_K(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K)
                  : tg == GGML_TYPE_Q5_K && td == GGML_TYPE_Q5_K ? G9_FFM_K(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K)
-                 : tg == GGML_TYPE_Q5_K && td == GGML_TYPE_Q6_K ? G9_FFM_K(GGML_TYPE_Q5_K, GGML_TYPE_Q6_K) : nullptr;
+                 : tg == GGML_TYPE_Q5_K && td == GGML_TYPE_Q6_K ? G9_FFM_K(GGML_TYPE_Q5_K, GGML_TYPE_Q6_K)
+                 : tg == GGML_TYPE_Q6_K && td == GGML_TYPE_Q6_K ? G9_FFM_K(GGML_TYPE_Q6_K, GGML_TYPE_Q6_K) : nullptr;
 #undef G9_FFM_K
     static float * fmb[16] = {};
     if (kern2 && use_ffm && ts_dev_ < 16) {

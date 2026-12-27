@@ -33,6 +33,7 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -1127,18 +1128,20 @@ static __device__ __forceinline__ float row16_sum(float v) {
 // columns y * TB / 16 .. + TB / 16 of head h with k_gdn_pf_scan's lanes and sum order. k, q, v, g come in chunks of TC
 // tokens through LDS, the next chunk loaded into registers while this one runs (the one-step register prefetch left
 // a global load's latency in every step of the serial loop)
-template <int SV, int TB, int TC, bool DPP>   // DPP: row16_sum for the two 16-lane sums
+// Verify (G9_R13_GDN, upstream e62ad1c): nt <= TC, so one chunk and no loop over chunks, 32-bit indices, no state write; the same sums
+template <int SV, int TB, int TC, bool DPP, bool Verify = false>   // DPP: row16_sum for the two 16-lane sums
 __global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, float * __restrict__ S, const float * __restrict__ qs,
         const float * __restrict__ ks, const float * __restrict__ vs, const float * __restrict__ gs, float * __restrict__ so,
         int Hk, int H, float scale, bool save = true) {   // save false: S stays (a draft check; k_gdn_commit advances it)
-    const CodePf<40> cpf_(threadIdx.x, blockIdx.y < 2);
+    const CodePf<Verify ? 28 : 40> cpf_(threadIdx.x, blockIdx.y < 2);   // Verify is 1.9 KB of code: no line past its end
+    using Idx = std::conditional_t<Verify, int, int64_t>;
     constexpr int LPC = 16, RPL = SV / LPC, CPP = TB / LPC, NKQ = TC * SV / TB;
     static_assert(TC * SV % TB == 0 && TC * CPP <= TB && 2 * TC <= TB && LPC == 16, "scan_c staging");
     __shared__ float lk[TC][SV], lq[TC][SV], lv[TC][CPP], lg[TC][2];
     const int t = threadIdx.x, h = blockIdx.x, hk = h % Hk, lc = t % LPC, cb = blockIdx.y * CPP, col = cb + t / LPC;
     float m[RPL];
     {
-        const float * row = S + ((int64_t) h * SV + col) * SV;
+        const float * row = S + ((Idx) h * SV + col) * SV;
 #pragma unroll
         for (int r = 0; r < RPL; ++r) m[r] = row[r * LPC + lc];
     }
@@ -1147,23 +1150,23 @@ __global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, float * __restrict
 #pragma unroll
         for (int u = 0; u < NKQ; ++u) {
             const int i = t + TB * u, tk = c0 + i / SV;
-            const int64_t o = ((int64_t) tk * Hk + hk) * SV + i % SV;
+            const Idx o = ((Idx) tk * Hk + hk) * SV + i % SV;
             rk[u] = tk < nt ? ks[o] : 0.0f;
             rq[u] = tk < nt ? qs[o] : 0.0f;
         }
-        if (t < TC * CPP) { const int tk = c0 + t / CPP; rv = tk < nt ? vs[((int64_t) tk * H + h) * SV + cb + t % CPP] : 0.0f; }
-        if (t < 2 * TC) { const int tk = c0 + t / 2; rg = tk < nt ? gs[((int64_t) tk * H + h) * 2 + t % 2] : 0.0f; }
+        if (t < TC * CPP) { const int tk = c0 + t / CPP; rv = tk < nt ? vs[((Idx) tk * H + h) * SV + cb + t % CPP] : 0.0f; }
+        if (t < 2 * TC) { const int tk = c0 + t / 2; rg = tk < nt ? gs[((Idx) tk * H + h) * 2 + t % 2] : 0.0f; }
     };
     fetch(0);
-    for (int c0 = 0; c0 < nt; c0 += TC) {
-        __syncthreads();   // the previous chunk's LDS reads are done
+    for (int c0 = 0; c0 < (Verify ? TC : nt); c0 += TC) {
+        if constexpr (!Verify) __syncthreads();   // the previous chunk's LDS reads are done
 #pragma unroll
         for (int u = 0; u < NKQ; ++u) { const int i = t + TB * u; lk[i / SV][i % SV] = rk[u]; lq[i / SV][i % SV] = rq[u]; }
         if (t < TC * CPP) lv[t / CPP][t % CPP] = rv;
         if (t < 2 * TC) lg[t / 2][t % 2] = rg;
         __syncthreads();
-        if (c0 + TC < nt) fetch(c0 + TC);
-        const int n = min(TC, nt - c0);
+        if (!Verify && c0 + TC < nt) fetch(c0 + TC);
+        const int n = Verify ? nt : min(TC, nt - c0);
         for (int tt = 0; tt < n; ++tt) {
             float k[RPL], q[RPL];
 #pragma unroll
@@ -1184,10 +1187,10 @@ __global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, float * __restrict
             if (!DPP)
 #pragma unroll
                 for (int o = LPC / 2; o > 0; o >>= 1) at += __shfl_xor(at, o, 64);
-            if (lc == 0) so[((int64_t) (c0 + tt) * H + h) * SV + col] = at * scale;
+            if (lc == 0) so[((Idx) (c0 + tt) * H + h) * SV + col] = at * scale;
         }
     }
-    if (!save) return;
+    if (Verify || !save) return;
     float * row = S + ((int64_t) h * SV + col) * SV;
 #pragma unroll
     for (int r = 0; r < RPL; ++r) row[r * LPC + lc] = m[r];
@@ -2474,6 +2477,9 @@ static void pk16_drop(hipStream_t) {}
 Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) : Qwen35(f, c, o, nullptr) {}
 
 Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o, const TsRankArg * peer_of) : f_(f), c_(qwen_slice(f, c0)), o_(o) {
+    if (const char * kv = getenv("G9_KV"); kv && !strcmp(kv, "rotor4") && !o.kv_q8)   // before anything is loaded; it ran as f16 without a word
+        throw std::runtime_error("G9_KV=rotor4 is not supported on Qwen4 / Qwen3.8 yet (only on NemoChonk, and on Muse Glimmer as G9_GL_KV=rotor4): "
+                                 "use G9_KV=q8_0, or unset it for f16");
     const char * tse = getenv("G9_TSPLIT"), * rse = getenv("G9_RSPLIT");
     if (rse && *rse) {
         if (tse && *tse) throw std::runtime_error("G9_RSPLIT and G9_TSPLIT exclude each other");
@@ -3119,6 +3125,7 @@ Qwen35::~Qwen35() {
         }
     }
     if (tk_host_) (void) hipHostFree(tk_host_);
+    if (ga_host_) (void) hipHostFree(ga_host_);
     for (int g = 0; g < 2; ++g) {
         if (mpin_[g]) (void) hipHostFree(mpin_[g]);
         if (mpev_[g]) (void) hipEventDestroy(mpev_[g]);
@@ -3724,7 +3731,11 @@ void Qwen35::layer_moe(int il, int nt) {
     // row split: this card's half of the routed experts' rows (the trunk's; the MTP block's when G9_RS_MTP cut them)
     const bool rs = rs_ && (il < c.n_layer || (!c.gate_up_merged && M(L(il, "ffn_gate_exps.weight")).L.N == F / 2));
     if (rs && nt <= mv_cols_) {
-        if (!q4_moe_rs(il, nt)) throw std::runtime_error("row split: these expert types are not supported");
+        if (!q4_moe_rs(il, nt)) {
+            auto ty = [&](const char * n) { return std::string(ggml_type_name(M(L(il, n)).L.type)); };
+            throw std::runtime_error("row split: these expert types are not supported: " + L(il, "") + " gate " + ty("ffn_gate_exps.weight") + ", up " +
+                                     ty("ffn_up_exps.weight") + ", down " + ty("ffn_down_exps.weight"));
+        }
         return;
     }
     if (c.qwen4 && q4_moe(il, nt)) return;
@@ -4019,7 +4030,11 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C) {
             Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkvs, c.conv_dim(), conv_[il].as<float>() + (q4g_on() ? 0 : (n_past_ & 1) * half),
             Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), qs, ks, vs, gs, Hk, H, c.eps, nullptr, qst,
             q4g_v<&Q4Step::conv>(), q4g_on() ? (int64_t) half : 0);
-        k_gdn_pf_scan_c<128, 256, 8, true><<<dim3(H, 8), 256, 0, st_>>>(nt, ssm_[il].as<float>(), qs, ks, vs, gs, so, Hk, H, 1.0f / sqrtf((float) SV), false);
+        // G9_R13_GDN=1 (default 0): the scan in its one-chunk form. H bound: every index into S ([H][128][128]) and the staged rows fits 32 bits
+        static const bool r13 = getenv("G9_R13_GDN") && atoi(getenv("G9_R13_GDN")) == 1;
+        const bool one = r13 && nt >= 1 && nt <= 8 && Hk > 0 && Hk <= H && H <= INT_MAX / (128 * 128);
+        auto * scan = one ? k_gdn_pf_scan_c<128, 256, 8, true, true> : k_gdn_pf_scan_c<128, 256, 8, true>;
+        scan<<<dim3(H, 8), 256, 0, st_>>>(nt, ssm_[il].as<float>(), qs, ks, vs, gs, so, Hk, H, 1.0f / sqrtf((float) SV), false);
         float * yf = nullptr;
         int lpb = 0;
 #ifdef G9_GFX900
@@ -4286,8 +4301,12 @@ const float * Qwen35::prefill_embd(const float * embd, int nx, int ny, bool mtp_
     const int p = n_past_ + pos_off_;
     std::vector<int> pos((size_t) 4 * n);
     for (int i = 0; i < n; ++i) { pos[4 * i] = p; pos[4 * i + 1] = p + i / nx; pos[4 * i + 2] = p + i % nx; pos[4 * i + 3] = 0; }
+    // tensor split: prefill()'s chunk-start handshake (G9_SPLIT_CANCEL), so an image whose client left stops at the same chunk on
+    // every rank. Not on one card or a layer split: pf_yield would also run other slots' steps between an image's chunks there
+    const bool tsc = comm_ && !rs_;
     if (pm_ <= 0) {   // no GEMM prefill: one row at a time (decode()'s path with the row's positions)
         for (int i = 0; i < n; ++i) {
+            if (i && tsc) pf_split_edge();
             decode(-1, embd + (size_t) i * E, &pos[4 * i]);
             if (mtp_on_ && mtp_pairs) {
                 G9_CK(hipMemcpyAsync(hcat_.p, hpend_.p, (size_t) E * 4, hipMemcpyDeviceToDevice, st_));
@@ -4320,6 +4339,7 @@ const float * Qwen35::prefill_embd(const float * embd, int nx, int ny, bool mtp_
     static const bool ipc = !getenv("G9_IMG_POS_CLEAR") || atoi(getenv("G9_IMG_POS_CLEAR")) != 0;
     try {
     for (int s = 0, ci = 0; s < n; s += P, ++ci) {
+        if (ci && tsc) pf_split_edge();
         P = (n - s + nch - ci - 1) / (nch - ci);
         go_far();   // layer split: the first layers' card (no-op on one card)
         gemm_->begin();
@@ -4883,6 +4903,42 @@ void Qwen35::topk_enqueue(const float * src, int64_t stride, int nrows, int K, f
     if (direct) return;
     G9_CK(hipMemcpyAsync(host, fv, (size_t) nrows * K * 4, hipMemcpyDeviceToHost, st_));
     G9_CK(hipMemcpyAsync(host + 512, fi, (size_t) nrows * K * 4, hipMemcpyDeviceToHost, st_));
+}
+
+// out[row][i] = the logit ids[i] of row blockIdx.y, straight to mapped host memory. rank >= 0 (row split): h logits a half row, of
+// which this card has its own (Qwen35::rs_id's places); it writes the ids it holds, the other card the rest
+__global__ void __launch_bounds__(256) k_gather(const float * __restrict__ x, int64_t xs, const int * __restrict__ ids, int n, float * __restrict__ out, int rank, int h) {
+    constexpr int R = Qwen35::RS_RUN;
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;
+    int id = ids[i];
+    if (rank >= 0) {
+        if (id / R % 2 != rank) return;
+        id = rank * h + id / (2 * R) * R + id % R;
+    }
+    out[(size_t) blockIdx.y * n + i] = x[blockIdx.y * xs + id];
+}
+
+const float * Qwen35::gather_rows(const float * src, int64_t stride, int nrows, const int32_t * ids, int n) {
+    if (n < 1 || n > GATHER || nrows < 1 || nrows > NMAX || (rs_ && !ts_fan())) return nullptr;
+    for (int i = 0; i < n; ++i) if (ids[i] < 0 || ids[i] >= c_.n_vocab) return nullptr;
+    if (!ga_host_ && hipHostMalloc((void **) &ga_host_, (size_t) (NMAX + 1) * GATHER * 4, hipHostMallocCoherent | hipHostMallocPortable | hipHostMallocMapped) != hipSuccess) {
+        ga_host_ = nullptr;
+        return nullptr;
+    }
+    memcpy(ga_host_, ids, (size_t) n * 4);
+    float * host = ga_host_;
+    auto run = [=](Qwen35 & r, const float * x, int rank) {
+        float * d = nullptr;   // the buffer as this card sees it
+        G9_CK(hipHostGetDevicePointer((void **) &d, host, 0));
+        k_gather<<<dim3((n + 255) / 256, nrows), 256, 0, r.st_>>>(x, stride, (const int *) d, n, d + GATHER, rank, r.c_.n_vocab / 2);
+    };
+    if (rs_) {   // as topk_rows: src is rank 0's address of the row, the other card's rows are in its own buffer
+        const bool mtp = src >= mtplog_.as<float>() && src < mtplog_.as<float>() + mtplog_.n / 4;
+        const int64_t off = src - (mtp ? mtplog_ : logits_).as<float>();
+        ts_run([=](Qwen35 & r) { run(r, (mtp ? r.mtplog_ : r.logits_).as<float>() + off, r.ts_rank_); });
+    } else run(*this, src, -1);
+    return host + GATHER;
 }
 
 void Qwen35::mtp_upload(const float * rows, int n) {
