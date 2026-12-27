@@ -25,6 +25,7 @@
 #include <exception>
 #include <functional>
 #include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <thread>
 
@@ -320,7 +321,7 @@ __global__ void __launch_bounds__(HD) k_gl_qk(float * __restrict__ q, const floa
     const int p0 = p0_.get(dint_base(g_gl_step.p0)), base = base_.get(dint_base(g_gl_step.sb));
     gl_qk_body(q, k, v, qn, kn, kc, vc, inv_freq, Hq, Hkv, eps, p0 + (int) blockIdx.y, base, W, rope, kvrow);
 }
-// decode_batch: column b at its own slot's position, into that slot's K and V (kvslot halves apart in kc / vc)
+// a pass of several slots: column b at its own slot's position, into that slot's K and V (kvslot halves apart in kc / vc)
 __global__ void __launch_bounds__(HD) k_gl_qk_batch(float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v,
         const float * __restrict__ qn, const float * __restrict__ kn, __half * __restrict__ kc, __half * __restrict__ vc,
         const float * __restrict__ inv_freq, int Hq, int Hkv, float eps, GlBatchMeta m, int64_t kvslot, int W, int rope, int64_t kvrow) {
@@ -579,7 +580,7 @@ __global__ void __launch_bounds__(256) k_gl_attn(const float * __restrict__ q, c
     const int p0 = p0_.get(dint_base(g_gl_step.p0)), base = base_.get(dint_base(g_gl_step.sb));
     gl_attn_body<G, F16Q, FUSED_W4Y>(q, K, V, part, gate, ylg, p0 + (int) blockIdx.x, base, W, swa, kvrow, Hq, nt, ntl, nchmax, scale);
 }
-// decode_batch with G9_GL_ATTN_V2=0: token b attends to its own slot's K and V (kvslot halves apart) from its own position
+// a pass of several slots with G9_GL_ATTN_V2=0: token b attends to its own slot's K and V (kvslot halves apart) from its own position
 template <int G, bool F16Q, int FUSED_W4Y = 0>
 __global__ void __launch_bounds__(256) k_gl_attn_batch1(const float * __restrict__ q, const __half * __restrict__ K, const __half * __restrict__ V,
         float * __restrict__ part, const float * __restrict__ gate, uint32_t * __restrict__ ylg,
@@ -922,10 +923,11 @@ static __device__ __forceinline__ float gl_mix_hi(uint32_t h, float w, float acc
 // keys 4a .. 4a + 3 of the tile, in PV dims 8a .. 8a + 7. Writes k_gl_attn's part_ layout. LDS 6 MR + 4 KB.
 // A lane holds MR rows. G = 16: head h of the MR = TB tokens. G = 8: h = 8 (token group) + (head): lanes h < 8 have the first MR
 // tokens, h >= 8 the next MR (none when TB = 1: they load K and V for the others). A row's arithmetic does not depend on where it sits.
-// p0: the position of the pass's token 0 (token t is at p0 + t), lo0: the first key grid row 0 counts its chunks from, base: the ring's wrap.
+// The block's tokens are the pass's columns t0 .. t1 (at most TB, of one sequence); column t is at position p0 + t. lo0: the first key grid
+// row 0 counts its chunks from, base: the ring's wrap, nt: the pass's columns.
 template <int G, int TB>
 static __device__ __forceinline__ void gl_attn_v2_body(const float * __restrict__ q, const __half * __restrict__ K, const __half * __restrict__ V,
-        float * __restrict__ part, int p0, int lo0, int base, int W, int swa, int64_t kvrow, int Hq, int nt, int nch, int cap, float scale) {
+        float * __restrict__ part, int t0, int t1, int p0, int lo0, int base, int W, int swa, int64_t kvrow, int Hq, int nt, int nch, int cap, float scale) {
     constexpr int BK = 64, MR = gl_v2_rows(G, TB);
     static_assert(G == 16 || G == 8, "G");
     constexpr int UK = 8, UV = 4;   // iterations of the QK / PV loops unrolled together: 16 / 8 have more loads in flight than 128 VGPRs hold (spills)
@@ -934,8 +936,7 @@ static __device__ __forceinline__ void gl_attn_v2_body(const float * __restrict_
     alignas(16) __shared__ uint32_t ps[BK / 2][16][MR];   // the tile's exps, keys (2i, 2i + 1)
     __shared__ uint4 kv[256];                            // K [32 dims][64 keys], then V [16 keys][128 dims]
     const int tid = threadIdx.x, a = tid & 15, h = tid >> 4;
-    const int t0 = blockIdx.x * TB, c = blockIdx.y, kvh = blockIdx.z;
-    const int t1 = min(nt, t0 + TB) - 1;                 // the block's last token
+    const int c = blockIdx.y, kvh = blockIdx.z;
     const int kb = gl_lo(p0 + t0, swa), ke = p0 + t1 + 1;   // the keys of all its tokens
     const auto ch_of = [&](int tk) { return gl_ch2(p0 + tk + 1 - gl_lo(p0 + tk, swa), cap); };
     const int chs[2] = {ch_of(t0), ch_of(t1)};
@@ -1114,20 +1115,21 @@ k_gl_attn_v2(const float * __restrict__ q, const __half * __restrict__ K, const 
         DInt p0_, DInt base_, int W, int swa, int64_t kvrow, int Hq, int nt, int nch, int cap, float scale) {
     const int p0 = p0_.get(dint_base(g_gl_step.p0)), base = base_.get(dint_base(g_gl_step.sb));
     // grid row 0 has the first chunk of the pass's first token
-    gl_attn_v2_body<G, TB>(q, K, V, part, p0, gl_lo(p0, swa), base, W, swa, kvrow, Hq, nt, nch, cap, scale);
+    const int t0 = blockIdx.x * TB;
+    gl_attn_v2_body<G, TB>(q, K, V, part, t0, min(nt, t0 + TB) - 1, p0, gl_lo(p0, swa), base, W, swa, kvrow, Hq, nt, nch, cap, scale);
 }
-// decode_batch: token b (a block's one token: TB 1) attends to its own slot's K and V (kvslot halves apart) from its own position, over the
-// chunks and in the arithmetic of a decode() there; its grid rows count from its own first chunk
-template <int G>
+// a pass of several slots: block m.blk[x] has up to TB columns of one slot, which attend to that slot's K and V (kvslot halves apart) from
+// their own positions, over the chunks and in the arithmetic of a decode() there; its grid rows count from its first column's first chunk
+template <int G, int TB>
 __global__ void __launch_bounds__(256)
 #ifdef __HIP_DEVICE_COMPILE__
 __attribute__((amdgpu_waves_per_eu(2)))
 #endif
 k_gl_attn_batch(const float * __restrict__ q, const __half * __restrict__ K, const __half * __restrict__ V, float * __restrict__ part,
         GlBatchMeta m, int64_t kvslot, int W, int swa, int64_t kvrow, int Hq, int nt, int nch, int cap, float scale) {
-    const int b = blockIdx.x, p = m.pos[b];
+    const int k = m.blk[blockIdx.x], b = k & 255, p = m.pos[b];
     const int64_t so = (int64_t) m.slot[b] * kvslot;
-    gl_attn_v2_body<G, 1>(q, K + so, V + so, part, p - b, gl_lo(p, swa), swa > 0 ? m.ring[b] : 0, W, swa, kvrow, Hq, nt, nch, cap, scale);
+    gl_attn_v2_body<G, TB>(q, K + so, V + so, part, b, k >> 8, p - b, gl_lo(p, swa), swa > 0 ? m.ring[b] : 0, W, swa, kvrow, Hq, nt, nch, cap, scale);
 }
 
 // ---- the global layers' K and V in low-bit rows (G9_GL_KV=q8_0 | rotor4; rows, rotation and fp16 window: kv_rotor.h) ----
@@ -1235,7 +1237,7 @@ __global__ void __launch_bounds__(HD) k_gl_qk_h_lb(const __half * __restrict__ q
 // that holds window keys of some of a token's keys and low-bit ones of others is thus read once from each side, masked by the token's own
 // position, so what a token computes still does not depend on the block's other tokens (a run without keys of its own changes nothing).
 template <KvQuantType TY, int G, int TB>
-static __device__ __forceinline__ void gl_attn_lb_body(const float * __restrict__ q, const GlLbKv kvp, float * __restrict__ part, int p0,
+static __device__ __forceinline__ void gl_attn_lb_body(const float * __restrict__ q, const GlLbKv kvp, float * __restrict__ part, int t0, int t1, int p0,
         int Hq, int Hkv, int nt, int nch, int cap, float scale) {
     constexpr int BK = 64, MR = gl_v2_rows(G, TB);
     static_assert(G == 16 || G == 8, "G");
@@ -1246,8 +1248,8 @@ static __device__ __forceinline__ void gl_attn_lb_body(const float * __restrict_
     alignas(16) __shared__ uint32_t ps[BK / 2][16][MR];
     __shared__ uint4 kv[256];
     const int tid = threadIdx.x, a = tid & 15, h = tid >> 4;
-    const int t0 = blockIdx.x * TB, c = blockIdx.y, kvh = blockIdx.z;
-    const int t1 = min(nt, t0 + TB) - 1, ke = p0 + t1 + 1;
+    const int c = blockIdx.y, kvh = blockIdx.z;
+    const int ke = p0 + t1 + 1;
     const auto ch_of = [&](int tk) { return gl_ch2(p0 + tk + 1, cap); };
     const int chs[2] = {ch_of(t0), ch_of(t1)};
     const int nsw = chs[0] == chs[1] ? 1 : 2;
@@ -1440,20 +1442,21 @@ __global__ void __launch_bounds__(256)
 __attribute__((amdgpu_waves_per_eu(2)))
 #endif
 k_gl_attn_lb(const float * __restrict__ q, GlLbKv kv, float * __restrict__ part, DInt p0_, int Hq, int Hkv, int nt, int nch, int cap, float scale) {
-    gl_attn_lb_body<TY, G, TB>(q, kv, part, p0_.get(dint_base(g_gl_step.p0)), Hq, Hkv, nt, nch, cap, scale);
+    const int p0 = p0_.get(dint_base(g_gl_step.p0)), t0 = blockIdx.x * TB;
+    gl_attn_lb_body<TY, G, TB>(q, kv, part, t0, min(nt, t0 + TB) - 1, p0, Hq, Hkv, nt, nch, cap, scale);
 }
-// decode_batch: token b with its own slot's rows (a slot's: kvslot bytes, its window's: wslot halves further) and position (k_gl_attn_batch)
-template <KvQuantType TY, int G>
+// a pass of several slots: k_gl_attn_batch's blocks, each with its own slot's rows (a slot's: kvslot bytes, its window's: wslot halves further)
+template <KvQuantType TY, int G, int TB>
 __global__ void __launch_bounds__(256)
 #ifdef __HIP_DEVICE_COMPILE__
 __attribute__((amdgpu_waves_per_eu(2)))
 #endif
 k_gl_attn_lb_batch(const float * __restrict__ q, GlLbKv kv, float * __restrict__ part, GlBatchMeta m, int64_t kvslot, int64_t wslot,
         int Hq, int Hkv, int nt, int nch, int cap, float scale) {
-    const int b = blockIdx.x;
+    const int k = m.blk[blockIdx.x], b = k & 255;
     const int64_t s = m.slot[b];
     const GlLbKv own = {kv.k + s * kvslot, kv.v + s * kvslot, kv.kf + s * wslot, kv.vf + s * wslot, kv.seed};
-    gl_attn_lb_body<TY, G, 1>(q, own, part, m.pos[b] - b, Hq, Hkv, nt, nch, cap, scale);
+    gl_attn_lb_body<TY, G, TB>(q, own, part, b, k >> 8, m.pos[b] - b, Hq, Hkv, nt, nch, cap, scale);
 }
 
 // k_gl_flash_attn on such rows (G = 16 or 8). All of the chunk's own keys (Kc, Vc: its rows rotated, fp16) and the LB_RECENT before it are read as
@@ -2335,11 +2338,11 @@ void Glimmer::set_on_tap_rank(std::function<void(int rank, const float * rows, i
 
 void Glimmer::reset() {
     if (ts_fan()) { ts_run([](Glimmer & r) { r.reset(); }); return; }
-    n_past_ = 0; last_n_ = 0; sbase_ = 0; tap_n_ = 0; win_ = LbWin();
+    n_past_ = 0; last_n_ = 0; vb_ns_ = 0; sbase_ = 0; tap_n_ = 0; win_ = LbWin();
     G9_CK(hipStreamSynchronize(st_));
 }
 
-// the active slot: every call but decode_batch works on it. A verify not committed yet is dropped, as by set_n_past
+// the active slot: every call but decode_batch and verify_batch works on it. A verify not committed yet is dropped, as by set_n_past
 void Glimmer::set_slot(int s) {
     if (s < 0 || s >= o_.n_slots) throw std::runtime_error("glimmer: slot " + std::to_string(s) + " of " + std::to_string(o_.n_slots));
     if (s == slot_) return;
@@ -2347,7 +2350,7 @@ void Glimmer::set_slot(int s) {
     ss_[slot_] = {n_past_, sbase_, win_};
     slot_ = s;
     n_past_ = ss_[s].n_past; sbase_ = ss_[s].sbase; win_ = ss_[s].win;
-    last_n_ = 0;
+    last_n_ = 0; vb_ns_ = 0;
 }
 
 int Glimmer::min_rewind() const { return sbase_ > 0 ? sbase_ + c_.n_swa - 1 : 0; }
@@ -2359,7 +2362,7 @@ void Glimmer::set_n_past(int n) {
         throw std::runtime_error("glimmer: cannot rewind to " + std::to_string(n) + " tokens: the sliding-window layers hold positions from " +
                                  std::to_string(sbase_) + " only (rewind to >= " + std::to_string(min_rewind()) + ", or reset and read again)");
     if (n == 0) sbase_ = 0;
-    n_past_ = n; last_n_ = 0;
+    n_past_ = n; last_n_ = 0; vb_ns_ = 0;
 }
 
 // the ring rows a pass of nt tokens at p0 needs and writes: its window is still held, the oldest rows go
@@ -2405,7 +2408,7 @@ void Glimmer::set_restored(int n) {
     if (ts_fan()) { ts_run([=](Glimmer & r) { r.set_restored(n); }); return; }
     if (n < 0 || n > o_.n_ctx) throw std::runtime_error("glimmer: set_restored out of range");
     sbase_ = W_ >= o_.n_ctx ? 0 : std::max(0, n - (c_.n_swa - 1));
-    n_past_ = n; last_n_ = 0; tap_n_ = 0;
+    n_past_ = n; last_n_ = 0; vb_ns_ = 0; tap_n_ = 0;
     win_ = LbWin{std::max(0, n - LB_RECENT), 0, 0};
 }
 
@@ -2479,7 +2482,7 @@ void Glimmer::set_tap_layers(std::vector<int> layers) {
 const float * Glimmer::tap_buffer() const { return tapb_.as<float>(); }
 
 void Glimmer::tap(int il, int nt) {
-    if (!tap_on_ || bat_.n || (rank_ != 0 && !tap_both_) || tap_of_[il] < 0) return;
+    if (!tap_on_ || (bat_.n && !bat_tap_) || (rank_ != 0 && !tap_both_) || tap_of_[il] < 0) return;
     const size_t E = c_.n_embd, nj = taps_.size();
     if (E % 4 == 0)
         k_gl_tap<<<dim3((unsigned) std::min<size_t>(4, (E / 4 + 255) / 256), (unsigned) nt), 256, 0, st_>>>(xres_[cur_].as<float4>(),
@@ -2554,22 +2557,47 @@ int Glimmer::dec_nch(int nt, int p0, int swa) const {
 template <class F> static void gl_with_g(int G, F f) {
     if (G == 8) f(std::integral_constant<int, 8>{}); else f(std::integral_constant<int, 16>{});
 }
-template <int MAX8 = 8, class F> static void gl_with_block(int G, int nt, F f) {
+template <int MAX8 = 8, int MAX16 = 4, class F> static void gl_with_block(int G, int nt, F f) {
     gl_with_g(G, [&](auto g) {
         if (nt == 1) f(g, std::integral_constant<int, 1>{});
         else if (nt == 2) f(g, std::integral_constant<int, 2>{});
         else if constexpr (decltype(g)::value == 8) {
             if (nt <= 4) f(g, std::integral_constant<int, 4>{}); else f(g, std::integral_constant<int, MAX8>{});
-        } else f(g, std::integral_constant<int, 4>{});
+        } else f(g, std::integral_constant<int, MAX16>{});
     });
+}
+
+// a pass of several slots: each slot's columns cut into blocks of at most `most`; the columns of the widest block; the grid's key chunks.
+// k_gl_attn_batch takes 4 columns (116 VGPRs with 16 q heads a kv head), k_gl_attn_lb_batch 2 with 16 heads and 4 with 8 (127; 4 with 16
+// spills scalars)
+constexpr int BAT_BLK = 4;
+static constexpr int gl_lb_blk(int G) { return G == 16 ? 2 : 4; }
+static void gl_batch_blocks(GlBatchMeta & m, int most) {
+    m.nblk = 0;
+    for (int b = 0, e; b < m.n; b = e) {
+        for (e = b + 1; e < m.n && e - b < most && m.slot[e] == m.slot[b]; ++e) {}
+        m.blk[m.nblk++] = b | (e - 1) << 8;
+    }
+}
+static int gl_batch_tb(const GlBatchMeta & m) {
+    int w = 1;
+    for (int k = 0; k < m.nblk; ++k) w = std::max(w, (m.blk[k] >> 8) - (m.blk[k] & 255) + 1);
+    return w;
+}
+int Glimmer::bat_nch(const GlBatchMeta & m, int swa) const {
+    int nch = 1;
+    for (int k = 0; k < m.nblk; ++k) {
+        const int b = m.blk[k] & 255, e = m.blk[k] >> 8;
+        nch = std::max(nch, dec_nch(e - b + 1, m.pos[b], swa));   // chunks counted from the block's first column
+    }
+    return nch;
 }
 
 void Glimmer::attn_dec(int il, int nt, int p0, bool w4y_direct) {
     const GlimmerConfig & c = c_;
     const int swa = c.is_swa[il] ? c.n_swa : 0, G = c.n_head / c.n_head_kv;
-    const bool bat = bat_.n > 0;   // decode_batch: a slot a column (nt = bat_.n, p0 unused)
-    int nch = graph_on() ? gg_->nch[swa ? 1 : 0] : bat ? 1 : dec_nch(nt, p0, swa);
-    for (int b = 0; b < bat_.n; ++b) nch = std::max(nch, dec_nch(1, bat_.pos[b], swa));
+    const bool bat = bat_.n > 0;   // columns of several slots (nt = bat_.n, p0 unused)
+    const int nch = graph_on() ? gg_->nch[swa ? 1 : 0] : bat ? bat_nch(bat_, swa) : dec_nch(nt, p0, swa);
     const int64_t kvs = kv_slot(il);
     const DInt dp0 = gd_p0(p0), base = swa ? gd_sb() : DInt(0);
     const dim3 grid(nt, nch, c.n_head_kv);
@@ -2609,8 +2637,9 @@ void Glimmer::attn_dec(int il, int nt, int p0, bool w4y_direct) {
     }
     if (attn_v2_) {
         const int cap = gl_cap2(nch2_, swa);
-        if (bat) gl_with_g(G, [&](auto g) {
-            k_gl_attn_batch<decltype(g)::value><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, bat_, kvs, W_, swa, kvrow_, c.n_head, nt, nch, cap, c.attn_scale);
+        if (bat) gl_with_block<4, BAT_BLK>(G, gl_batch_tb(bat_), [&](auto g, auto tb) {
+            const dim3 g2(bat_.nblk, nch, c.n_head_kv);
+            k_gl_attn_batch<decltype(g)::value, decltype(tb)::value><<<g2, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, bat_, kvs, W_, swa, kvrow_, c.n_head, nt, nch, cap, c.attn_scale);
         });
         else gl_with_block(G, nt, [&](auto g, auto tb) {
             constexpr int TB = decltype(tb)::value;
@@ -2652,17 +2681,17 @@ void Glimmer::attn_lb(int il, int nt, int p0, bool w4y_direct) {
         const int n = std::min(NMAX, nt - r);
         const float * k = k_.as<float>() + r * kvrow_, * v = v_.as<float>() + r * kvrow_, * q = q_.as<float>() + (int64_t) r * Hq * HD;
         float * part = part_.as<float>();
-        int nch = gr ? gg_->nch[0] : bat ? 1 : dec_nch(n, p0 + r, 0);
-        if (bat) for (int b = 0; b < n; ++b) {
-            kv_rotor_store_f32(st_, lb_cache(il, bat_.slot[b]), k + b * kvrow_, v + b * kvrow_, 1, bat_.pos[b]);
-            nch = std::max(nch, dec_nch(1, bat_.pos[b], 0));
+        const int nch = gr ? gg_->nch[0] : bat ? bat_nch(bat_lb_, 0) : dec_nch(n, p0 + r, 0);
+        if (bat) for (int b = 0, e; b < n; b = e) {   // a slot's columns together, as a forward_n's
+            for (e = b + 1; e < n && bat_.slot[e] == bat_.slot[b]; ++e) {}
+            kv_rotor_store_f32(st_, lb_cache(il, bat_.slot[b]), k + b * kvrow_, v + b * kvrow_, e - b, bat_.pos[b]);
         } else kv_rotor_store_f32(st_, lb_cache(il, slot_), k, v, n, gr ? 0 : p0 + r, gr ? lbp_.as<int>() : nullptr);
         const GlLbKv kv = gl_lb_rows(lb_cache(il, bat ? 0 : slot_));
         const DInt dp0 = gd_p0(p0 + r);
         gl_with_kv(kvq_, [&](auto ty) {
             constexpr KvQuantType TY = decltype(ty)::value;
-            if (bat) gl_with_g(Hq / Hkv, [&](auto g) {
-                k_gl_attn_lb_batch<TY, decltype(g)::value><<<dim3(n, nch, Hkv), 256, 0, st_>>>(q, kv, part, bat_, (int64_t) kv_bytes(il), (int64_t) (lbw_slot_ / 2), Hq, Hkv, n, nch, cap, c.attn_scale);
+            if (bat) gl_with_block<gl_lb_blk(8), gl_lb_blk(16)>(Hq / Hkv, gl_batch_tb(bat_lb_), [&](auto g, auto tb) {
+                k_gl_attn_lb_batch<TY, decltype(g)::value, decltype(tb)::value><<<dim3(bat_lb_.nblk, nch, Hkv), 256, 0, st_>>>(q, kv, part, bat_lb_, (int64_t) kv_bytes(il), (int64_t) (lbw_slot_ / 2), Hq, Hkv, n, nch, cap, c.attn_scale);
             });
             else gl_with_block<4>(Hq / Hkv, n, [&](auto g, auto tb) {   // as k_gl_attn_v2 (8 heads: blocks of 8 tokens would spill)
                 constexpr int TB = decltype(tb)::value;
@@ -3090,6 +3119,7 @@ const float * Glimmer::pass(const float * rows, int nt, int lm, float * host) {
     // direct w4y packing: every producer writes k_gl_w4's records directly (skips q8_1 and all 208 k_gl_w4y launches/pass)
     // note: lm == 1 with nt > 1 (short prefill < pf_min_) only computes logits for row nt - 1, so keep q8_ on the last layer there
     const bool w4y_direct = !gemm && all_w4_ && w4min_ > 0 && nt >= w4min_ && nt <= GLW4_NT && !(lm == 1 && nt > 1);
+    vb_ns_ = 0;
     if (gemm) gemm_->begin();
     swa_ring(p0, nt);
     lb_window(slot_, p0, nt, win_);
@@ -3142,20 +3172,58 @@ const float * Glimmer::decode(int32_t token) {
     return lg;
 }
 
-// One token for each of nb slots in one pass: the matvecs, norms and the head are a forward_n's of nb columns (a column's bits do not
-// depend on the others), the RoPE, the KV rows and the attention each column's own slot's (bat_). No taps, no graph: its kernels take
-// bat_ by value. Where a forward_n column is not decode()'s bits (batch1_ false: G9_GL_W4 other than 1, G9_GL_VERIFY_GEMM, a layer's
-// matrix k_gl_w4 does not take), and for one slot, it is a decode() a slot instead: the logits are decode()'s whatever the settings.
+// n[b] tokens of each of ns slots in one pass: the matvecs, norms and the head are a forward_n's of as many columns (a column's bits do not
+// depend on the others), the RoPE, the KV rows and the attention each column's own slot's (bat_). A slot's rings are wrapped once, for all of
+// its columns, as a forward_n does. No graph (a key for every mix of slots and widths): the kernels take bat_ by value. n_past is as it was.
+void Glimmer::batch_pass(const int * slots, const int * n, const int32_t * toks, int ns, bool taps) {
+    const GlimmerConfig & c = c_;
+    struct End { Glimmer & m; ~End() { m.bat_.n = 0; m.bat_tap_ = false; } } end{*this};
+    int nt = 0;
+    for (int b = 0; b < ns; ++b) {
+        SlotState & s = ss_[slots[b]];
+        const int ring = swa_ring(s.n_past, n[b], s.sbase);
+        lb_window(slots[b], s.n_past, n[b], s.win);
+        for (int t = 0; t < n[b]; ++t, ++nt) { bat_.slot[nt] = slots[b]; bat_.pos[nt] = s.n_past + t; bat_.ring[nt] = ring; }
+    }
+    bat_.n = nt;
+    if (lowbit()) { bat_lb_ = bat_; gl_batch_blocks(bat_lb_, gl_lb_blk(c.n_head / c.n_head_kv)); }
+    gl_batch_blocks(bat_, BAT_BLK);
+    bat_tap_ = taps && tap_on_ && !taps_.empty();
+    const bool w4y_direct = all_w4_;   // as pass()
+    G9_CK(hipEventSynchronize(pin_ev_));
+    embed_host(toks, nt, pin_);
+    upload_rows(pin_, nt);
+    launch_mix<0, false, false, true>(nt, c.n_embd, t_.as<float>(), nullptr, nullptr, c.eps, xres_[cur_].as<float>(),
+        V(0, "attn_norm.weight"), c.eps, xn_.p, (gl_q8_1 *) q8_.p, st_, w4y_direct ? w4y_.as<uint32_t>() : nullptr);
+    for (int il = 0; il < c.n_layer; ++il) layer(il, nt, 0, false, false, w4y_direct);
+    pass_head(nt, 2, nullptr, w4y_direct);
+    sbase_ = ss_[slot_].sbase; win_ = ss_[slot_].win;
+    last_n_ = 0; tap_p0_ = bat_.pos[0];
+    tap_n_ = bat_tap_ && (rank_ == 0 || tap_both_) ? nt : 0;
+}
+
+// all that can be refused, before anything is launched or counted
+void Glimmer::batch_check(const char * what, const int * slots, const int * n, int ns) const {
+    const std::string w = std::string("glimmer: ") + what;
+    if (ns < 1 || ns > o_.n_slots) throw std::runtime_error(w + " of " + std::to_string(ns) + " slots (1 .. " + std::to_string(o_.n_slots) + ")");
+    int nt = 0;
+    for (int b = 0; b < ns; ++b) {
+        const int s = slots[b], k = n ? n[b] : 1;
+        if (s < 0 || s >= o_.n_slots) throw std::runtime_error("glimmer: slot " + std::to_string(s) + " of " + std::to_string(o_.n_slots));
+        for (int j = 0; j < b; ++j) if (slots[j] == s) throw std::runtime_error(w + ": slot " + std::to_string(s) + " twice");
+        if (k < 1 || k > BMAX || (nt += k) > BMAX) throw std::runtime_error(w + ": 1 .. " + std::to_string(BMAX) + " columns in all, one or more a slot");
+        const int p = s == slot_ ? n_past_ : ss_[s].n_past;
+        if (p + k > o_.n_ctx) throw std::runtime_error("glimmer: context full (" + std::to_string(o_.n_ctx) + " tokens) in slot " + std::to_string(s));
+    }
+}
+
+// Where a forward_n column is not decode()'s bits (batch1_ false: G9_GL_W4 other than 1, G9_GL_VERIFY_GEMM, a layer's matrix k_gl_w4 does
+// not take), and for one slot, it is a decode() a slot instead: the logits are decode()'s whatever the settings.
 void Glimmer::decode_batch(const int * slots, const int32_t * toks, int nb) {
     if (ts_fan()) { ts_run([=](Glimmer & r) { r.decode_batch(slots, toks, nb); }); return; }
-    if (nb < 1 || nb > o_.n_slots) throw std::runtime_error("glimmer: decode_batch of " + std::to_string(nb) + " slots (1 .. " + std::to_string(o_.n_slots) + ")");
+    batch_check("decode_batch", slots, nullptr, nb);
     ss_[slot_] = {n_past_, sbase_, win_};
-    for (int b = 0; b < nb; ++b) {   // all that can be refused, before anything is launched or counted
-        const int s = slots[b];
-        if (s < 0 || s >= o_.n_slots) throw std::runtime_error("glimmer: slot " + std::to_string(s) + " of " + std::to_string(o_.n_slots));
-        for (int k = 0; k < b; ++k) if (slots[k] == s) throw std::runtime_error("glimmer: decode_batch: slot " + std::to_string(s) + " twice");
-        if (ss_[s].n_past + 1 > o_.n_ctx) throw std::runtime_error("glimmer: context full (" + std::to_string(o_.n_ctx) + " tokens) in slot " + std::to_string(s));
-    }
+    vb_ns_ = 0;
     const int was = slot_;
     if (nb == 1 || !batch1_) {
         struct Back { Glimmer & m; int s; ~Back() { m.set_slot(s); } } back{*this, was};
@@ -3169,26 +3237,48 @@ void Glimmer::decode_batch(const int * slots, const int32_t * toks, int nb) {
         }
         return;
     }
-    const GlimmerConfig & c = c_;
-    struct End { Glimmer & m; ~End() { m.bat_.n = 0; } } end{*this};
-    for (int b = 0; b < nb; ++b) {
-        SlotState & s = ss_[slots[b]];
-        bat_.slot[b] = slots[b]; bat_.pos[b] = s.n_past;
-        bat_.ring[b] = swa_ring(s.n_past, 1, s.sbase);
-        lb_window(slots[b], s.n_past, 1, s.win);
-    }
-    bat_.n = nb;
-    const bool w4y_direct = all_w4_;   // as pass()
-    G9_CK(hipEventSynchronize(pin_ev_));
-    embed_host(toks, nb, pin_);
-    upload_rows(pin_, nb);
-    launch_mix<0, false, false, true>(nb, c.n_embd, t_.as<float>(), nullptr, nullptr, c.eps, xres_[cur_].as<float>(),
-        V(0, "attn_norm.weight"), c.eps, xn_.p, (gl_q8_1 *) q8_.p, st_, w4y_direct ? w4y_.as<uint32_t>() : nullptr);
-    for (int il = 0; il < c.n_layer; ++il) layer(il, nb, 0, false, false, w4y_direct);
-    pass_head(nb, 2, nullptr, w4y_direct);
+    int one[MAX_SLOTS];
+    std::fill(one, one + nb, 1);
+    batch_pass(slots, one, toks, nb, false);
     for (int b = 0; b < nb; ++b) ++ss_[slots[b]].n_past;
-    n_past_ = ss_[was].n_past; sbase_ = ss_[was].sbase; win_ = ss_[was].win;
-    last_n_ = 0; tap_n_ = 0;
+    n_past_ = ss_[was].n_past;
+}
+
+// batch1_ false: a forward_n a slot, whose rows then go to their places
+void Glimmer::verify_batch(const int * slots, const int * n, const int32_t * toks, int ns, bool taps) {
+    if (ts_fan()) { ts_run([=](Glimmer & r) { r.verify_batch(slots, n, toks, ns, taps); }); return; }
+    batch_check("verify_batch", slots, n, ns);
+    ss_[slot_] = {n_past_, sbase_, win_};
+    vb_ns_ = 0;
+    if (batch1_) batch_pass(slots, n, toks, ns, taps);
+    else {
+        struct Back { Glimmer & m; int s; bool on; ~Back() { m.tap_on_ = on; m.set_slot(s); } } back{*this, slot_, tap_on_};
+        tap_on_ = false;
+        int off = std::accumulate(n, n + ns, 0);
+        for (int b = ns - 1; b >= 0; --b) {   // slot 0 last: its rows stay where they are, and no pass writes over a row in its place
+            off -= n[b];
+            set_slot(slots[b]);
+            forward_n(toks + off, n[b]);
+            for (int i = n[b] - 1; off > 0 && i >= 0 && logits_.p; --i)
+                G9_CK(hipMemcpyAsync(logits_.as<float>() + (size_t) (off + i) * v_loc_, logits_.as<float>() + (size_t) i * v_loc_, (size_t) v_loc_ * 4,
+                                     hipMemcpyDeviceToDevice, st_));
+        }
+        last_n_ = 0; tap_n_ = 0;
+    }
+    for (int b = 0; b < ns; ++b) { vb_slot_[b] = slots[b]; vb_n_[b] = n[b]; }
+    vb_ns_ = ns;
+}
+
+void Glimmer::commit_batch(const int * a) {
+    if (ts_fan()) { ts_run([=](Glimmer & r) { r.commit_batch(a); }); return; }
+    if (vb_ns_ < 1) throw std::runtime_error("glimmer: commit_batch without a verify_batch");
+    for (int b = 0; b < vb_ns_; ++b)
+        if (a[b] < 0 || a[b] > vb_n_[b])
+            throw std::runtime_error("glimmer: commit_batch " + std::to_string(a[b]) + " of " + std::to_string(vb_n_[b]) + " in slot " + std::to_string(vb_slot_[b]));
+    ss_[slot_] = {n_past_, sbase_, win_};
+    for (int b = 0; b < vb_ns_; ++b) ss_[vb_slot_[b]].n_past += a[b];
+    n_past_ = ss_[slot_].n_past;
+    vb_ns_ = 0;
 }
 
 const float * Glimmer::step_embd(const float * embd) {

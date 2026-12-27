@@ -5,6 +5,7 @@
 #include "mv.h"
 #include "nemochonk.h"
 #include "tsplit_cut.h"
+#include "../models/muse-glimmer/dflash2.h"   // by path: a bare "dflash2.h" is Qwen4's
 #ifdef G9_GFX900
 #include "mv_gfx900.h"
 #endif
@@ -594,6 +595,16 @@ FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int c
     return p;
 }
 
+// DFlash-2 beside a target split over n cards: about half of it on each of two (gl_dflash_target, G9_DFL_TS), else whole on the home card.
+// Which drafter fit_extra counts, it does not say, but its size does: under a TQ1_0 repack's figure it has none (g9-info asks for the taps
+// alone, perhaps beside a vision tower), under the published file's it is that repack. false: nothing is split
+static bool glimmer_drafter_split(int n_taps, int n, bool lm_split, int64_t n_vocab, DFlash2Drafter::Split & s) {
+    if (n != 2 || !lm_split || n_taps < 1 || !DFlash2Drafter::split_on()) return false;
+    s = DFlash2Drafter::split_bytes(n_vocab, true);
+    if (fit_extra < s.whole) s = DFlash2Drafter::split_bytes(n_vocab, false);
+    return fit_extra >= s.whole;
+}
+
 FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk, int n_taps, int rank, int n_cards) {
     FitPlan p;   // its hints: fit_glimmer_ctx (not Inkling's, p.ink)
     const bool tied = f.find("output.weight") == nullptr;
@@ -664,6 +675,12 @@ FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk,
               T * (size_t) n_taps * E * 4 + (size_t) 1024 * 16 * 130 * 4 + ((size_t) 256 << 20) + 2 * (big * 3 / 2) +
               (n > 2 ? ((size_t) 64 << 20) : 0) + SPARE + MISC;
     if (rank <= 0) p.weights += fit_extra;   // beside it on the home card: g9-server's DFlash2 drafter (weights, ring, scratch), the vision tower
+    if (DFlash2Drafter::Split s; glimmer_drafter_split(n_taps, n, lm_split, c.n_vocab, s)) {
+        // card 0 without the halves card 1 has (DFlash2Drafter::split_bytes); half of a context's ring, one a slot, on each
+        const size_t ring = DFlash2Ctx::bytes() / 2;
+        if (rank == 0) { p.weights -= std::min(fit_extra, s.off0); p.per_slot -= std::min(p.per_slot, ring); }
+        else           { p.weights += s.card1; p.per_slot += ring; }
+    }
     return p;
 }
 

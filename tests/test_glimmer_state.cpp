@@ -14,13 +14,16 @@
 //   mirror:   (a split) the residual stream of every rank after a prefill, decodes and verifies: the same bits on all of them
 //   graphs:   decode() and forward_n() of several widths at depths below, across and past the ring's wrap: graphs on = off
 //   slots:    four sequences at four depths, one of them crossing the ring's wrap, decode_batch of 1 .. 4 of them in changing orders =
-//             each one alone by decode(), and what decode() gives after it; ms a step of 1, 2, 3 and 4 slots
+//             each one alone by decode(), and what decode() gives after it; ms a step of 1, 2, 3 and 4 slots. Then verify_batch from the
+//             same depths: passes of 1 .. 16 columns, another width for each slot (a run across the ring's wrap among them), the drafts
+//             past what is kept wrong ones, commit_batch of a part, all or none = the same decode()s; its feature taps = forward_n's;
+//             what it refuses. Once with G9_GL_KV=f16 and once with rotor4 (and q8_0)
 //   prefill:  tokens read as a chunk = the same tokens decoded, at depths around the wrap (KLD; both paths round differently)
 //   rewind:   min_rewind() / rewind_floor() after a wrap, and a rewind by the ring gives the first pass's logits again
 //   ckpt:     state_regions() saved at n, the state read on past the window, restored: the same logits and drafts as before, and
 //             the same again after 200 more tokens
 //   archive:  the same through ConvArchive (state + global rows) after another conversation overwrote everything
-//   draft:    drafts and their probabilities at many anchors: graphs on = off
+//   draft:    drafts and their probabilities at many anchors: graphs on = off, the lm head for 8 rows = the first 8 of 15
 #include "glimmer.h"
 #include "../src/models/muse-glimmer/dflash2.h"
 #include "ckpt.h"
@@ -225,7 +228,16 @@ int main(int argc, char ** argv) {
         for (const std::vector<int> & x : std::vector<std::vector<int>>{{3, 1}, {2, 0, 3}, {2}, {1, 0, 3, 2}, {0, 2}, {3, 2, 1, 0}, {1}, {2, 3}, {0, 1, 2}, {3, 0, 1, 2}}) plan.push_back(x);
         int n_of[NS] = {};
         for (auto & x : plan) for (int s : x) ++n_of[s];
+        // the verify passes: a slot, its columns, how many of them are kept (0: right ones too, all dropped)
+        struct Run { int s, n, keep; };
+        const std::vector<std::vector<Run>> vplan = {
+            {{0, 1, 1}, {1, 5, 3}, {2, 8, 8}, {3, 2, 1}}, {{2, 3, 1}, {0, 4, 4}}, {{3, 7, 2}, {1, 1, 1}, {0, 2, 2}}, {{1, 8, 1}, {2, 4, 4}},
+            {{3, 3, 3}, {2, 1, 1}, {1, 4, 2}, {0, 8, 5}}, {{2, 16, 9}}, {{0, 1, 1}, {3, 15, 15}}, {{1, 3, 0}, {0, 2, 1}},
+            {{0, 1, 1}, {1, 1, 1}, {2, 1, 1}, {3, 1, 1}}, {{3, 5, 5}, {2, 6, 2}, {1, 5, 5}}};
+        int v_of[NS] = {}, n_ref[NS];
+        for (auto & x : vplan) for (const Run & r : x) v_of[r.s] += r.keep;
         constexpr int AFTER = 4;
+        for (int s = 0; s < NS; ++s) n_ref[s] = std::max(n_of[s], v_of[s]) + AFTER;
         auto tok = [&](int s, int i) { return T[(size_t) (i + 97 * s) % T.size()] + 13 * s; };   // four texts
         m.set_tap_enabled(false);
         Rows ref[NS];
@@ -234,10 +246,10 @@ int main(int argc, char ** argv) {
             std::vector<int32_t> x(dep[s]);
             for (int i = 0; i < dep[s]; ++i) x[i] = tok(s, i);
             m.prefill(x.data(), dep[s]);
-            for (int i = 0; i < n_of[s] + AFTER; ++i) { m.decode(tok(s, dep[s] + i)); ref[s].emplace_back(V); m.logits_to_host(ref[s].back().data()); }
+            for (int i = 0; i < n_ref[s]; ++i) { m.decode(tok(s, dep[s] + i)); ref[s].emplace_back(V); m.logits_to_host(ref[s].back().data()); }
             // other tokens over the rows just written: decode_batch must write its own, in the right place
             m.set_n_past(dep[s]);
-            for (int i = 0; i < n_of[s] + AFTER; ++i) m.decode(500 + 7 * i + s);
+            for (int i = 0; i < n_ref[s]; ++i) m.decode(500 + 7 * i + s);
             m.set_n_past(dep[s]);
         }
         int bad = 0, n = 0, past = 0, bad_id = 0, bad_after = 0, n_after = 0, at[NS] = {};
@@ -279,6 +291,93 @@ int main(int argc, char ** argv) {
         m.set_slot(0);
         const int np = m.n_past();
         check(throws({1, 1}) && throws({0, 4}) && throws({}) && throws({0, 1, 2, 3, 0}) && m.n_past() == np, "decode_batch refuses a slot twice, none, too many, one there is not");
+        // ---- verify_batch from the same depths
+        for (int s = 0; s < NS; ++s) { m.set_slot(s); m.set_n_past(dep[s]); }
+        m.set_slot(1);
+        bad = n = past = bad_id = bad_after = n_after = 0; worst = 0;
+        std::fill(at, at + NS, 0);
+        int across = 0, dropped = 0;
+        for (auto & x : vplan) {
+            std::vector<int> sl, wd, kp;
+            std::vector<int32_t> tk;
+            for (const Run & r : x) {
+                sl.push_back(r.s); wd.push_back(r.n); kp.push_back(r.keep);
+                const int p = dep[r.s] + at[r.s];
+                across += p / W != (p + r.n - 1) / W;
+                dropped += r.n - r.keep;
+                for (int i = 0; i < r.n; ++i) tk.push_back(r.keep == 0 || i < r.keep ? tok(r.s, p + i) : 900 + 11 * i + r.s);
+            }
+            std::vector<int32_t> id(tk.size());
+            m.verify_batch(sl.data(), wd.data(), tk.data(), (int) sl.size());
+            m.argmax_rows((int) tk.size(), id.data());
+            int row = 0;
+            for (const Run & r : x) {
+                for (int i = 0; i < r.n; ++i, ++row) {
+                    if (r.keep && i >= r.keep) continue;   // a wrong draft's row
+                    const std::vector<float> & want = ref[r.s][at[r.s] + i];
+                    m.row_to_host(m.logits_n(row), g.data());
+                    bad += against(want); ++n; past += dep[r.s] + at[r.s] + i >= W;
+                    bad_id += id[row] != (int32_t) (std::max_element(want.begin(), want.end()) - want.begin());
+                }
+            }
+            m.commit_batch(kp.data());
+            for (const Run & r : x) at[r.s] += r.keep;
+        }
+        snprintf(ds, sizeof ds, "max |diff| %g", worst);
+        check(n > 0 && bad == 0, "verify_batch, 1 .. 16 columns of 1 .. 4 slots = decode() in each: " + std::to_string(bad) + " of " + std::to_string(n) + " rows differ (" + ds +
+              "), " + std::to_string(past) + " of them past the ring's wrap, " + std::to_string(across) + " runs across it, " + std::to_string(dropped) + " columns dropped");
+        if (!across) skip("a slot's run across the ring's wrap: no depth reached it");
+        check(bad_id == 0, "argmax_rows of a shared verify: each column's own (" + std::to_string(bad_id) + " differ)");
+        check(m.slot() == 1, "the active slot is the same after shared verifies");
+        for (int s = 0; s < NS; ++s) {
+            m.set_slot(s);
+            bad_after += m.n_past() != dep[s] + v_of[s];
+            for (int i = 0; i < AFTER; ++i, ++n_after) { m.decode(tok(s, dep[s] + v_of[s] + i)); m.logits_to_host(g.data()); bad_after += against(ref[s][v_of[s] + i]); }
+        }
+        check(bad_after == 0, "decode() in each slot after the shared verifies: " + std::to_string(bad_after) + " of " + std::to_string(n_after) + " rows differ");
+        m.set_slot(0);
+        {   // what it refuses, and what drops a verify that waits for its commit
+            int32_t tk[32];
+            std::fill(tk, tk + 32, 1000);
+            const auto refused = [&](std::vector<int> x, std::vector<int> w) { try { m.verify_batch(x.data(), w.data(), tk, (int) x.size()); } catch (const std::exception &) { return true; } return false; };
+            const auto no_commit = [&](std::vector<int> a) { try { m.commit_batch(a.data()); } catch (const std::exception &) { return true; } return false; };
+            const int was = m.n_past();
+            bool ok = refused({0, 0}, {1, 1}) && refused({0, 4}, {1, 1}) && refused({}, {}) && refused({0, 1}, {9, 8}) && refused({0, 1}, {3, 0}) && refused({0}, {17}) && no_commit({1});
+            const int two[2] = {0, 1}, w[2] = {3, 2};
+            m.verify_batch(two, w, tk, 2);
+            ok = ok && no_commit({4, 0}) && no_commit({0, -1});
+            m.set_slot(1);
+            ok = ok && no_commit({1, 1});
+            m.set_slot(0);
+            check(ok && m.n_past() == was, "verify_batch refuses a slot twice, none, one there is not, no columns, over 16; commit_batch more than was read, and a dropped verify");
+        }
+        if (m.batch_one_pass()) {   // the drafter's feature rows: a slot's columns in the shared pass = its own forward_n's
+            const std::vector<int> was = m.tap_layers();
+            if (was.empty()) m.set_tap_layers({0, 2, m.cfg().n_layer - 1});
+            m.set_tap_enabled(true);
+            const size_t rowf = m.tap_layers().size() * (size_t) m.n_embd();
+            const int sl[3] = {2, 0, 3}, wd[3] = {5, 1, 4};
+            std::vector<int32_t> tk;
+            for (int b = 0; b < 3; ++b) for (int i = 0; i < wd[b]; ++i) tk.push_back(tok(sl[b], 40 + i));
+            const auto grab = [&](int rows) { std::vector<uint32_t> r((size_t) rows * rowf); G9_CK(hipStreamSynchronize(m.stream())); G9_CK(hipMemcpy(r.data(), m.tap_buffer(), r.size() * 4, hipMemcpyDeviceToHost)); return r; };
+            m.verify_batch(sl, wd, tk.data(), 3, true);
+            const bool rows_ok = m.tap_rows() == (int) tk.size();
+            const std::vector<uint32_t> all = grab((int) tk.size());
+            const int none[3] = {0, 0, 0};
+            m.commit_batch(none);
+            int bt = 0;
+            for (int b = 0, off = 0; b < 3; off += wd[b++]) {
+                m.set_slot(sl[b]);
+                m.forward_n(&tk[off], wd[b]);
+                const std::vector<uint32_t> own = grab(wd[b]);
+                m.commit(0);
+                for (int i = 0; i < wd[b]; ++i) bt += memcmp(&all[(off + i) * rowf], &own[i * rowf], rowf * 4) != 0;
+            }
+            m.set_tap_enabled(false);
+            if (was.empty()) m.set_tap_layers({});
+            m.set_slot(0);
+            check(rows_ok && bt == 0, "feature taps of a shared verify = forward_n's in each slot (" + std::to_string(bt) + " of " + std::to_string(tk.size()) + " rows differ)");
+        } else skip("feature taps of a shared verify: these settings verify one slot after the other");
         check(m.batch_one_pass() || getenv("G9_GL_W4") || getenv("G9_GL_V4") || getenv("G9_GL_VERIFY_GEMM"), "the slots share one pass over the weights");
         double ms1 = 0;
         for (int nb = 1; nb <= NS; ++nb) {
@@ -293,6 +392,21 @@ int main(int argc, char ** argv) {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 16;
             if (nb == 1) ms1 = ms;
             printf("  %d slot%s: %.2f ms a step, %.1f tok/s together (%.2f x one)\n", nb, nb == 1 ? " " : "s", ms, 1000 * nb / ms, nb * ms1 / ms);
+        }
+        for (auto & w : std::vector<std::vector<int>>{{4, 4}, {6, 6}, {8, 8}, {2, 2, 2, 2}, {3, 3, 3, 3}, {4, 4, 4, 4}, {9, 1, 1, 1}}) {
+            cool();
+            const int x[NS] = {0, 1, 2, 3}, none[NS] = {};
+            int32_t tk[Glimmer::BMAX];
+            int cols = 0;
+            std::string ws;
+            for (int k : w) { cols += k; ws += (ws.empty() ? "" : " + ") + std::to_string(k); }
+            std::fill(tk, tk + Glimmer::BMAX, 1000);
+            auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 16; ++i) {
+                if (i == 4) t0 = std::chrono::steady_clock::now();
+                m.verify_batch(x, w.data(), tk, (int) w.size()); m.argmax_rows(cols, tk); m.commit_batch(none);
+            }
+            printf("  verify of %s columns: %.2f ms\n", ws.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 12);
         }
         for (int s = NS - 1; s >= 0; --s) { m.set_slot(s); m.reset(); }   // slot 0 for the other parts
         m.set_tap_enabled(true);
@@ -412,8 +526,8 @@ int main(int argc, char ** argv) {
     // ---- draft graphs
     if (dft && part("draft")) {
         if (!dft->tsplit() && m.lm_split()) skip("draft graphs: a whole drafter with a split lm head has none, graphs on = off compares plain drafts");
-        int bad = 0, nd = 0;
-        double ms[2] = {0, 0};
+        int bad = 0, nd = 0, bad8 = 0, n8 = 0;
+        double ms[2] = {0, 0}, ms8 = 0;
         m.reset(); dc.reset();
         int p = 0;
         for (int d : depths({40, 700, 2000, 2290, 2600, W + 50, LEN - 100})) {
@@ -427,6 +541,15 @@ int main(int argc, char ** argv) {
                     n[g] = dft->draft(dc, T[p], p, x[g], c[g]);
                     if (k >= 8) ms[g] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 }
+                {   // the lm head for the first 8 rows only
+                    int32_t y[dfl2::P]; float cy[dfl2::P];
+                    const auto t0 = std::chrono::steady_clock::now();
+                    dft->draft_queue(dc, T[p], p, 8);
+                    const int ny = dft->draft_finish(y, cy), kc = std::min(8, n[1]);
+                    if (k >= 8) ms8 += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    ++n8;
+                    bad8 += ny < kc || memcmp(y, x[1], (size_t) kc * 4) || memcmp(cy, c[1], (size_t) kc * 4);
+                }
                 nd += k >= 8;
                 bad += n[0] != n[1] || memcmp(x[0], x[1], (size_t) n[0] * 4) || memcmp(c[0], c[1], (size_t) n[0] * 4);
                 m.decode(T[p]);
@@ -434,7 +557,9 @@ int main(int argc, char ** argv) {
         }
         if (!nd) skip("drafts and their probabilities: 0 drafts compared, no depth was run");
         else check(bad == 0, "drafts and their probabilities: graphs on = off, by bits (" + std::to_string(bad) + " differ)");
-        if (nd) printf("  a draft: %.3f ms plain, %.3f ms by graph (%d each)\n", ms[0] / nd, ms[1] / nd, nd);
+        if (n8) check(bad8 == 0, "drafts with the lm head for 8 rows = the first 8 of 15, by bits (" + std::to_string(bad8) + " of " + std::to_string(n8) + " differ; the head ran " +
+                      std::to_string(dft->lattice_rows()) + " rows)");
+        if (nd) printf("  a draft: %.3f ms plain, %.3f ms by graph, %.3f ms with 8 rows of the lm head (%d each)\n", ms[0] / nd, ms[1] / nd, ms8 / nd, nd);
     }
     printf("%s (%d failures)\n", g_fail ? "FAILED" : "PASSED", g_fail);
     return g_fail ? 1 : 0;

@@ -7,7 +7,7 @@
 //
 // The key: columns, one row's logits or all, taps, the buffers, the active slot (its KV pointers), and the key chunks of k_gl_attn(_v2)'s grids (dec_nch, rounded up:
 // blocks past a column's keys write an empty partial, which k_gl_comb skips, so the sums are the plain pass's bit for bit).
-// Left plain: prefill chunks, decode_batch of two or more slots, G9_GL_VERIFY_GEMM's verify, and passes below position 64 (one chunk: k_gl_attn writes the
+// Left plain: prefill chunks, decode_batch of two or more slots and verify_batch, G9_GL_VERIFY_GEMM's verify, and passes below position 64 (one chunk: k_gl_attn writes the
 // output projection's activations itself; k_gl_attn_v2 always goes through k_gl_comb).
 
 struct GlGraphs {

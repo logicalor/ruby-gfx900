@@ -21,7 +21,8 @@
 //
 // Slots (GlimmerOptions::n_slots, 1 .. 8): as many sequences, each with its own KV rows, rings and length. set_slot picks the one every
 // call works on (slot 0 at the start: with one slot nothing changes); decode_batch gives several slots a token each in one
-// pass, the weights read once, each slot's logits decode()'s bit for bit.
+// pass, the weights read once, each slot's logits decode()'s bit for bit. verify_batch is that pass with several columns a slot
+// (BMAX = 16 in all): a forward_n of each slot's own width at once, commit_batch then keeps each slot's own number of them.
 //
 // Decode graphs (glimmer_graph.inc, G9_GL_GRAPH, default 1; G9_GRAPH=0 turns every engine's off): decode() and forward_n()
 // past position 64 replay their layers and lm head as one hipGraph a card.
@@ -85,8 +86,13 @@ struct GlTsSlot {
     int seq = 0;
 };
 
-// decode_batch's columns, a kernel argument (by value): column b's position, its ring's wrap (gl_row's base) and its slot
-struct GlBatchMeta { int n, pos[8], ring[8], slot[8]; };
+// the columns of a decode_batch / verify_batch pass, a kernel argument (by value): column b's position, its ring's wrap (gl_row's
+// base: one a slot, for all of its columns) and its slot. A slot's columns are neighbours, at consecutive positions. blk: the blocks
+// of the attention's grid, first column | last << 8, each of one slot's columns only
+struct GlBatchMeta {
+    static constexpr int MAX = 16;
+    int n, nblk, pos[MAX], ring[MAX], slot[MAX], blk[MAX];
+};
 
 struct GlimmerOptions {
     int n_ctx = 4096;          // a slot
@@ -103,6 +109,7 @@ public:
     static constexpr int CMAX = 8;    // columns a matvec launch
     static constexpr int MAX_TAPS = 8;
     static constexpr int MAX_SLOTS = 8;
+    static constexpr int BMAX = GlBatchMeta::MAX;   // columns a verify_batch, all slots together (k_gl_w4 reads the weights once for 16)
 
     Glimmer(const GGUFFile & f, const GlimmerConfig & c, const GlimmerOptions & o);
     ~Glimmer();
@@ -145,6 +152,13 @@ public:
     // topk_rows), the bits decode(toks[b]) in that slot gives. Taps only with nb 1. The active slot stays the active one.
     void decode_batch(const int * slots, const int32_t * toks, int nb);
     bool batch_one_pass() const { return batch1_; }   // false: these settings or weights make it a decode() a slot (the same logits)
+    // speculative verify of ns (1 .. n_slots) different slots in one pass: n[b] >= 1 tokens of slots[b] at its own length, all of them one
+    // after the other in toks (BMAX at most in all), not committed. The rows of logits_n, argmax_rows and topk_rows are in the order of
+    // toks, each the bits forward_n (so decode) in that slot gives. taps: also the drafter's feature rows, in tap_buffer() in that order
+    // (no on_tap call; none where batch_one_pass() is false). commit_batch(a): slots[b] keeps the first a[b] (0 .. n[b]) of its tokens;
+    // to be called before any other pass, set_slot or rewind, which drop the verify. The active slot stays the active one.
+    void verify_batch(const int * slots, const int * n, const int32_t * toks, int ns, bool taps = false);
+    void commit_batch(const int * a);
 
     void reset();                     // empty sequence
     void set_n_past(int n);           // rewind (or confirm) to n tokens; throws below min_rewind()
@@ -239,6 +253,9 @@ private:
     void tap(int il, int nt);
     void swa_ring(int p0, int nt);            // before a pass: its window is held; where the ring wraps (ring_), what it still holds after
     int swa_ring(int p0, int nt, int & sbase) const;
+    void batch_pass(const int * slots, const int * n, const int32_t * toks, int ns, bool taps);   // decode_batch's and verify_batch's
+    void batch_check(const char * what, const int * slots, const int * n, int ns) const;          // n null: a column each
+    int bat_nch(const GlBatchMeta & m, int swa) const;   // key chunks of its blocks' grid
     int dec_nch(int nt, int p0, int swa) const;   // key chunks of k_gl_attn / k_gl_attn_v2 for these columns
     // glimmer_graph.inc
     bool graph_begin(int nt, int lm, const float * host, bool gemm, bool w4y_direct);
@@ -297,7 +314,9 @@ private:
     struct SlotState { int n_past = 0, sbase = 0; LbWin win; };
     std::vector<SlotState> ss_;               // the slots' (the active one's are n_past_, sbase_, win_)
     int slot_ = 0;
-    GlBatchMeta bat_ = {};                    // n > 0: decode_batch's pass is being launched
+    GlBatchMeta bat_ = {}, bat_lb_ = {};      // n > 0: a pass of several slots is being launched; its low-bit layers' (other blocks)
+    bool bat_tap_ = false;                    // ... with taps
+    int vb_ns_ = 0, vb_slot_[MAX_SLOTS] = {}, vb_n_[MAX_SLOTS] = {};   // the verify_batch that waits for its commit (0: none)
     int W_ = 0, sbase_ = 0;                   // sbase_: the oldest position the rings hold
     int ring_ = 0;                            // this pass's wrap (gl_row's base)
     std::unique_ptr<GlGraphs> gg_;

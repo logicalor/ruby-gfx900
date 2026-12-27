@@ -96,6 +96,15 @@ struct GlLookGate {
     }
 };
 
+// The most DFlash-2 drafts ctl could choose to verify of up to n, whatever their confidences: its choice when all are 1 (each count's
+// lead over a lower one only grows with every confidence), also for pick_for_load, which starts from it. The draft's lm head needs no
+// more rows (DFlash2Drafter::draft_queue), and with no more the choice is the same
+static int gl_most_drafts(GlDflCtl & ctl, int n) {
+    float one[dfl2::P];
+    std::fill(one, one + dfl2::P, 1.0f);
+    return ctl.pick(one, std::min(n, dfl2::P));
+}
+
 // the target's half of DFlash-2: its embeddings and lm head, and the two cards' hooks under the tensor split
 static DFlash2Target gl_dflash_target(Glimmer * g, const GGUFFile & f) {
     DFlash2Target tg;
@@ -497,7 +506,7 @@ public:
                 if (cy.nd > 0 || !use_dfl || cy.room <= 0) return;
                 if (cy.dfl_ok) {
                     cy.tq = clk::now();
-                    dft_->draft_queue(dctx_, pend, m.n_past());
+                    dft_->draft_queue(dctx_, pend, m.n_past(), gl_most_drafts(ctl_, cy.room));
                     cy.queued = true;
                 } else if (!warned) {
                     warned = true;
@@ -740,10 +749,16 @@ private:
 // - a waiting request takes the idle slot that has the most of its prompt (live state, else a checkpoint), else the least recently
 //   used one. Every prompt starts with the same few header tokens: under SHARE of them are no reason to take a chat's slot
 // - one slot busy: GlimmerEngine's cycle (lookup or DFlash-2 drafts, the same rules), at its speed
-// - several replies being written: a token each a pass (Glimmer::decode_batch, the weights read once), no drafts. A reply that is alone
-//   again drafts again: its DFlash-2 context has a gap then, so it starts over from there (DFlash2Drafter::ingest)
+// - several replies being written: one pass for all of them (Glimmer::verify_batch, the weights read once), each with its pending token
+//   and its lookup drafts (G9_GL_BATCH_SPEC, 1; 0: no drafts), G9_GL_BATCH_COLS (12, at most 16) columns in all: a further draft
+//   goes to the slot whose drafts held best lately, none to one whose drafts mostly failed. Each slot keeps its own number of them
+// - two of them (G9_GL_SLOT_SPEC, 1; 0: not): DFlash-2 drafts too, a draft pass each in turn, then the shared verify with as many as
+//   GlDflCtl::pick_for_load finds worth their columns there (G9_DFL_LOAD_SCALE); without G9_GL_BATCH_SPEC a cycle each in turn. Only
+//   while that makes more tokens a ms than the shared pass alone: both are measured (DraftSwitch), the other one tried now and then.
+//   Every pass of two keeps their DFlash-2 contexts going. After passes of three or more a context has a gap and starts over from there
+//   (DFlash2Drafter::ingest)
 // - a prompt is read in the chunks GlimmerEngine reads it in; between two of them the replies being written get G9_DECODE_SHARE (0.5) of
-//   the time, and a waiting prompt with less to read than what is left of this one is read first
+//   the time (one of them: with its drafts, as if alone), and a waiting prompt with less to read than what is left of this one is read first
 // Every way gives decode()'s logits bit for bit and each token is one draw of its request's sampler, so a reply is what the
 // request gets with --slots 1 from the same reused prefix, whatever the other slots do.
 class GlimmerSlots : public GenEngine {
@@ -774,8 +789,9 @@ public:
                 m_->set_on_tap_rank([this](int r, const float * rows, int n, int pos0) { if (!defer_tap_) dft_->ingest_rank(r, S_[at_].dctx, rows, n, pos0); });
             else
                 m_->on_tap = [this](const float * rows, int n, int pos0) { if (!defer_tap_) dft_->ingest(S_[at_].dctx, rows, n, pos0); };
-            fprintf(stderr, "g9-server: Muse Glimmer: DFlash-2 drafter %s (%.2f GB on home card, up to %d drafts a cycle%s, while one slot is busy%s)\n",
-                    dflash.c_str(), dft_->weight_bytes() / 1e9, op.n_max, ctl_.on ? " (adaptive)" : "", dft_->tsplit() ? ", tensor-split" : "");
+            fprintf(stderr, "g9-server: Muse Glimmer: DFlash-2 drafter %s (%.2f GB on home card, up to %d drafts a cycle%s, while %s%s)\n",
+                    dflash.c_str(), dft_->weight_bytes() / 1e9, op.n_max, ctl_.on ? " (adaptive)" : "", slot_spec_ ? "one or two replies are written" : "one reply is written",
+                    dft_->tsplit() ? ", tensor-split" : "");
         }
         lg_.resize(m_->n_vocab());
         init_ckpt();
@@ -870,6 +886,19 @@ private:
         long n_lk = 0, n_dfl = 0, n_plain = 0, n_shared = 0, acc_lk = 0, acc_dfl = 0, dr_lk = 0, dr_dfl = 0;
         long n_pool = 0, acc_pool = 0, dr_pool = 0;   // of the lookup's: the n-gram tables'
         double dfl_ms = 0;
+        int cool = 0, streak = 0;            // GlLookGate's back-off, this reply's
+        float hold = HOLD;                   // the share of its lookup drafts that held lately (drafts whose predecessors all did)
+        void held(int nd, int a) { for (int k = 0; k < nd && k <= a; ++k) hold += ((k < a ? 1.0f : 0.0f) - hold) * 0.15f; }
+    };
+    static constexpr float HOLD = 0.7f;      // before any was tried
+    // a slot's part of a shared pass: columns off .. off + nd have its pending token and nd drafts (in); a of them held, then came next
+    struct Part {
+        int s = 0, off = 0, nd = 0, src = 0, a = 0;   // src: 1 lookup, 2 DFlash-2
+        bool pool = false, ok = true;
+        double t_draft = 0;
+        int32_t next = -1, in[Glimmer::NMAX] = {};
+        float conf[dfl2::P] = {};
+        std::string err;
     };
 
     int n_slots_() const { return (int) S_.size(); }
@@ -919,12 +948,7 @@ private:
             if (stop_) break;
             admit();
             if (const int s = next_prompt((size_t) -1); s >= 0) { mark_ = clk::now(); owed_ = 0; read_prompt(s); continue; }
-            const std::vector<int> act = writing();
-            if (act.size() > 1) step(act);
-            else if (act.size() == 1) {
-                try { cycle(act[0]); }
-                catch (const std::exception & e) { fail(act[0], e.what()); }
-            }
+            if (const std::vector<int> act = writing(); !act.empty()) write(act);
         }
         // shutting down: every request that waits gets an answer (generate() takes no more: stop_ is set under qm_)
         for (int s = 0; s < n_slots_(); ++s) if (S_[s].job) { S_[s].job->err = "the server is shutting down"; finish(s); }
@@ -992,6 +1016,15 @@ private:
         catch (const std::exception & e) { fail(s, e.what()); }
         S.reading = false;
     }
+    // the replies being written go on: one alone with its drafts, several together
+    void write(const std::vector<int> & act) {
+        if (act.size() > 1) step(act); else solo(act[0]);
+    }
+    int solo(int s) {   // the tokens it gained
+        try { return cycle(s); }
+        catch (const std::exception & e) { fail(s, e.what()); }
+        return 0;
+    }
     // the replies being written get their share of the time since mark_ (reading)
     void pay() {
         std::vector<int> act = writing();
@@ -999,10 +1032,10 @@ private:
         G9_CK(hipStreamSynchronize(m_->stream()));
         const auto ms = [](clk::time_point a) { return std::chrono::duration<double, std::milli>(clk::now() - a).count(); };
         owed_ += ms(mark_) * share_ / (1 - share_);
-        if (dft_) m_->set_tap_enabled(true);   // off for a long prompt's first chunks; one reply alone keeps its drafter going
+        if (dft_) m_->set_tap_enabled(true);   // off for a long prompt's first chunks; the replies keep their drafter going
         while (owed_ > 0 && !act.empty() && !stop_) {
             const auto t0 = clk::now();
-            step(act);
+            write(act);
             owed_ -= ms(t0);
             act = writing();
         }
@@ -1059,6 +1092,7 @@ private:
         S.gr = S.lp = S.use_dfl = S.warned = false;
         S.tb = {}; S.said.clear();
         S.n_lk = S.n_dfl = S.n_plain = S.n_shared = S.acc_lk = S.acc_dfl = S.dr_lk = S.dr_dfl = S.n_pool = S.acc_pool = S.dr_pool = 0; S.dfl_ms = 0;
+        S.cool = S.streak = 0; S.hold = HOLD;
         out.n_prompt = N;
         out.finish = "length";
         use(s);
@@ -1266,50 +1300,171 @@ private:
         return take(S, S.pend = draw(S, 0));
     }
 
-    // ---- several replies: a token each, one pass
-    void step(const std::vector<int> & act) {
-        int sl[Glimmer::MAX_SLOTS], nb = 0;
-        int32_t tk[Glimmer::MAX_SLOTS];
-        for (int s : act) {
-            try { if (!goes_on(s)) continue; }
-            catch (const std::exception & e) { fail(s, e.what()); continue; }
-            sl[nb] = s; tk[nb++] = S_[s].pend;
+    // the lookup's drafts after pend, at most room: from the longest match among the slot's own tokens and the prompt's lines without their
+    // numbers, else from the n-gram tables (pool). The match's length (0: none), the c drafts in d
+    int lookup(Slot & S, int room, int32_t * d, int & c, bool & pool) {
+        c = 0; pool = false;
+        if (S.spec < 1 || room <= 0 || !lk_on_) return 0;
+        const int nh = (int) S.cur.size() + 1, nmax = std::min(room, gl_lookup_n());
+        auto h = [&](int i) { return i < nh - 1 ? S.cur[i] : S.pend; };
+        int at = -1;
+        int len = LookupCtl::find_ix(S.ix, true, h, nh, d, nmax, c, at);
+        if (!S.job->alt.tok.empty()) {
+            int32_t d2[Glimmer::NMAX];
+            int c2 = 0;
+            const int l2 = LookupCtl::find_ix(S.job->alt, false, h, nh, d2, nmax, c2, at);
+            if (l2 > 0 && l2 >= len) { len = l2; c = c2; std::copy(d2, d2 + c2, d); }
         }
-        if (nb == 0) return;
-        try {
-            use(sl[0]);
-            defer_tap_ = nb > 1 || !S_[sl[0]].use_dfl;
-            m_->decode_batch(sl, tk, nb);
-            int K = 0;
-            bool greedy = false;
-            for (int b = 0; b < nb; ++b) { K = std::max(K, S_[sl[b]].tkK); greedy |= S_[sl[b]].tkK == 1; }
-            rows_in(nb, K, greedy);
-        } catch (const std::exception & e) {   // the pass was all of theirs
-            const std::string what = e.what();
-            for (int b = 0; b < nb; ++b) fail(sl[b], what);
-            return;
+        if (len <= 0) {
+            len = S.stack.offer_pools(h, nh, d, nmax, c);
+            pool = len > 0;
+        }
+        return len > 0 && c > 0 ? len : 0;
+    }
+    // a pass's counts: src 1 the lookup's drafts, 2 DFlash-2's, 0 none; a of the nd held
+    static void count(Slot & S, int src, int nd, int a, bool pool) {
+        ++S.job->out.cycles; S.job->out.accepted += a;
+        if (src == 1) {
+            ++S.n_lk; S.dr_lk += nd; S.acc_lk += a;
+            if (pool) { ++S.n_pool; S.dr_pool += nd; S.acc_pool += a; }
+            S.held(nd, a);
+        } else if (src == 2) { ++S.n_dfl; S.dr_dfl += nd; S.acc_dfl += a; }
+    }
+
+    // The drafts of a shared pass, into its parts. dfl: DFlash-2's too (two slots), for a slot without a lookup that is likely to hold: a
+    // draft pass each, then as many as pick_for_load finds worth it in a pass of nb slots. The lookups share the columns left: the
+    // next one goes to the draft most likely to hold by its slot's record, none to one under LEAST (a column more costs a pass of
+    // several slots about a quarter of what a token of it does)
+    void plan(Part * pt, int nb, bool dfl) {
+        constexpr float LEAST = 0.25f;
+        int want[Glimmer::MAX_SLOTS] = {}, left = dfl ? Glimmer::BMAX - nb : std::max(0, batch_cols_ - nb);
+        float p[Glimmer::MAX_SLOTS] = {};   // that the slot's next draft holds
+        for (int b = 0; b < nb; ++b) {
+            Part & q = pt[b];
+            Slot & S = S_[q.s];
+            const int pos = (int) S.cur.size(), room = std::min({Glimmer::BMAX - nb, S.max_new - S.job->out.n_gen, n_ctx_ - pos - 2});
+            if (room <= 0) continue;
+            const int len = lookup(S, room, q.in + 1, want[b], q.pool);
+            if (len > 0) { q.src = 1; p[b] = S.hold; }
+            if (dfl && S.dctx.hi == pos && !(len >= gate_.min_len && S.hold >= 0.5f)) {
+                int32_t d[dfl2::P];
+                const auto t = clk::now();
+                dft_->draft_queue(S.dctx, S.pend, pos, gl_most_drafts(ctl_, room));
+                int n = dft_->draft_finish(d, q.conf);
+                q.t_draft = std::chrono::duration<double, std::milli>(clk::now() - t).count();
+                n = ctl_.pick_for_load(q.conf, std::min(n, room), nb);
+                if (n > 0) { q.src = 2; q.pool = false; want[b] = n; std::copy(d, d + n, q.in + 1); }
+            }
+            for (int k = 0; k < want[b]; ++k) if (q.in[1 + k] < 0) { want[b] = k; break; }   // never an image row's placeholder
+            if (q.src == 2) { q.nd = want[b]; left -= q.nd; }
+        }
+        for (; left < 0; ++left) {
+            Part * w = pt;
+            for (int b = 1; b < nb; ++b) if (pt[b].nd > w->nd) w = pt + b;
+            --w->nd;
+        }
+        for (; left > 0; --left) {
+            int best = -1;
+            for (int b = 0; b < nb; ++b)
+                if (pt[b].src == 1 && pt[b].nd < want[b] && p[b] >= LEAST && (best < 0 || p[b] > p[best])) best = b;
+            if (best < 0) break;
+            ++pt[best].nd; p[best] *= S_[pt[best].s].hold;
         }
         for (int b = 0; b < nb; ++b) {
-            Slot & S = S_[sl[b]];
-            try {
-                S.cur.push_back(tk[b]);
-                S.ix.extend(S.cur);
-                if (learn_) S.stack.observe_tokens(&tk[b], 1);
-                ++S.job->out.cycles;
-                ++(nb > 1 ? S.n_shared : S.n_plain);
-                const int32_t y = draw(S, b);
-                after(sl[b], take(S, S.pend = y));
-            } catch (const std::exception & e) { fail(sl[b], e.what()); }
+            if (pt[b].nd > 0) continue;
+            if (pt[b].src == 1) { float & h = S_[pt[b].s].hold; h += (HOLD - h) * 0.05f; }   // passed over: tried again some offers later
+            pt[b].src = 0;
         }
     }
 
+    // ---- several replies: one pass, each slot's pending token and its drafts
+    void step(const std::vector<int> & act) {
+        Part pt[Glimmer::MAX_SLOTS];
+        int nb = 0;
+        for (int s : act) {
+            try { if (!goes_on(s)) continue; }
+            catch (const std::exception & e) { fail(s, e.what()); continue; }
+            pt[nb].s = s; pt[nb++].in[0] = S_[s].pend;
+        }
+        if (nb == 0) return;
+        if (nb == 1) { solo(pt[0].s); return; }
+        const auto t0 = clk::now();
+        const auto since = [&] { return std::chrono::duration<double, std::milli>(clk::now() - t0).count(); };
+        const bool one = m_->batch_one_pass(), spec = one && batch_spec_;
+        const bool duo = nb == 2 && slot_spec_ && dft_ && S_[pt[0].s].use_dfl && S_[pt[1].s].use_dfl;
+        if (duo) {
+            int id[2];
+            for (int b = 0; b < 2; ++b) id[b] = S_[pt[b].s].live.id_task.load(std::memory_order_relaxed);
+            if (!std::equal(id, id + 2, duo_id_)) { std::copy(id, id + 2, duo_id_); duo_ = DraftSwitch(); duo_.on = true; }
+        }
+        const bool dfl = duo && (!one || duo_.dflash());
+        if (dfl && !spec) {   // a cycle each
+            int n = 0;
+            for (int b = 0; b < nb; ++b) n += solo(pt[b].s);
+            if (one) duo_.seen(n, since());
+            return;
+        }
+        int sl[Glimmer::MAX_SLOTS], n[Glimmer::MAX_SLOTS], keep[Glimmer::MAX_SLOTS], cols = 0;
+        const auto fail_all = [&](const std::string & what) { for (int b = 0; b < nb; ++b) fail(pt[b].s, what); };
+        try {
+            if (spec) plan(pt, nb, dfl);
+            int32_t tk[Glimmer::BMAX];
+            int K = 0;
+            bool greedy = false;
+            for (int b = 0; b < nb; ++b) {
+                Part & q = pt[b];
+                sl[b] = q.s; n[b] = 1 + q.nd; q.off = cols;
+                std::copy(q.in, q.in + n[b], tk + cols);
+                cols += n[b];
+                K = std::max(K, S_[q.s].tkK); greedy |= S_[q.s].tkK == 1;
+            }
+            defer_tap_ = true;
+            if (one) m_->verify_batch(sl, n, tk, nb, duo);
+            else m_->decode_batch(sl, tk, nb);
+            rows_in(cols, K, greedy);
+        } catch (const std::exception & e) { fail_all(std::string(e.what())); return; }   // the pass was all of theirs
+        for (int b = 0; b < nb; ++b) {   // cycle()'s verify, on the slot's own rows
+            Part & q = pt[b];
+            Slot & S = S_[q.s];
+            try {
+                q.a = g9::glimmer::verify_drafts(q.in + 1, q.nd, [&](int i) { return draw(S, q.off + i); },
+                                                 [&](int32_t y) { return ends(S, y) || S.tb.due(); }, q.next);
+            } catch (const std::exception & e) { q.ok = false; q.err = e.what(); }
+            keep[b] = q.ok ? 1 + q.a : 0;
+        }
+        try { if (one) m_->commit_batch(keep); }
+        catch (const std::exception & e) { fail_all(std::string(e.what())); return; }
+        const bool taps = duo && one && m_->tap_rows() == cols;
+        int got = 0;
+        for (int b = 0; b < nb; ++b) {
+            Part & q = pt[b];
+            Slot & S = S_[q.s];
+            if (!q.ok) { fail(q.s, q.err); continue; }
+            try {
+                if (taps) dft_->ingest(S.dctx, m_->tap_buffer() + (size_t) q.off * dfl2::TW, 1 + q.a, (int) S.cur.size());
+                S.cur.insert(S.cur.end(), q.in, q.in + 1 + q.a);
+                S.ix.extend(S.cur);
+                if (learn_) S.stack.observe_tokens(q.in, 1 + q.a);
+                count(S, q.src, q.nd, q.a, q.pool);
+                ++S.n_shared; S.dfl_ms += q.t_draft;
+                if (q.src == 2) ctl_.observe((float) q.t_draft, 0, q.nd, q.a, q.conf);   // the pass's time is not one slot's
+                got += 1 + q.a;
+                bool live = true;
+                for (int j = 0; j < q.a && live; ++j) live = take(S, q.in[1 + j]);
+                if (live) live = take(S, S.pend = q.next);
+                after(q.s, live);
+            } catch (const std::exception & e) { fail(q.s, e.what()); }
+        }
+        if (duo && one) duo_.seen(got, since());
+    }
+
     // ---- one reply alone: GlimmerEngine's cycle (its drafts, their choice and the verify)
-    void cycle(int s) {
+    int cycle(int s) {   // the tokens it gained
         Slot & S = S_[s];
         Glimmer & m = *m_;
-        if (solo_ != S.job->T.data()) { solo_ = S.job->T.data(); gate_.begin(); ctl_.begin(); }   // another reply than the last cycle's
         use(s);
-        if (!goes_on(s)) return;
+        if (!goes_on(s)) return 0;
+        gate_.cool = S.cool; gate_.streak = S.streak;   // the other slots' cycles may come between this reply's
         GenOut & out = S.job->out;
         const auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
         int32_t d[Glimmer::NMAX], lkd[Glimmer::NMAX], in[Glimmer::NMAX];
@@ -1320,30 +1475,15 @@ private:
         bool pool = false;                           // the lookup's match is the n-gram tables'
         int nd = 0, src = 0, lk_len = 0, lk_c = 0;   // src: 1 lookup, 2 DFlash-2; lk_*: the match on offer, its drafts (in lkd) when DFlash-2 goes first
         double t_draft = 0;
-        if (S.spec >= 1 && room > 0 && lk_on_) {
-            const int nh = (int) S.cur.size() + 1, nmax = std::min(room, gl_lookup_n());
-            auto h = [&](int i) { return i < nh - 1 ? S.cur[i] : S.pend; };
-            int c = 0, at = -1;
-            int len = LookupCtl::find_ix(S.ix, true, h, nh, d, nmax, c, at);
-            if (!S.job->alt.tok.empty()) {   // the lines without their numbers
-                int32_t d2[Glimmer::NMAX];
-                int c2 = 0;
-                const int l2 = LookupCtl::find_ix(S.job->alt, false, h, nh, d2, nmax, c2, at);
-                if (l2 > 0 && l2 >= len) { len = l2; c = c2; std::copy(d2, d2 + c2, d); }
-            }
-            if (len <= 0) {
-                len = S.stack.offer_pools(h, nh, d, nmax, c);
-                pool = len > 0;
-            }
-            if (len > 0 && c > 0) {
-                lk_len = len;
-                if (!dfl_ok || gate_.take(len)) { nd = c; src = 1; }
-                else { lk_c = c; std::copy(d, d + c, lkd); }
-            }
+        int c = 0;
+        if (const int len = lookup(S, room, d, c, pool); len > 0) {
+            lk_len = len;
+            if (!dfl_ok || gate_.take(len)) { nd = c; src = 1; }
+            else { lk_c = c; std::copy(d, d + c, lkd); }
         }
         if (nd == 0 && dfl_ok) {
             const auto tq = clk::now();
-            dft_->draft_queue(S.dctx, S.pend, m.n_past());
+            dft_->draft_queue(S.dctx, S.pend, m.n_past(), gl_most_drafts(ctl_, room));
             nd = dft_->draft_finish(d, conf);
             t_draft = ms(tq, clk::now());
             nd = ctl_.pick(conf, std::min(nd, room));
@@ -1374,16 +1514,17 @@ private:
         S.ix.extend(S.cur);
         if (learn_) S.stack.observe_tokens(in, 1 + a);
         if (S.dctx.hi > m.n_past()) DFlash2Drafter::trim(S.dctx, m.n_past());
-        ++out.cycles; out.accepted += a;
-        if (src == 1) { ++S.n_lk; S.dr_lk += nd; S.acc_lk += a; } else if (src == 2) { ++S.n_dfl; S.dr_dfl += nd; S.acc_dfl += a; } else ++S.n_plain;
-        if (src == 1 && pool) { ++S.n_pool; S.dr_pool += nd; S.acc_pool += a; }
+        count(S, src, nd, a, pool);
+        if (src == 0) ++S.n_plain;
         S.dfl_ms += t_draft;
         if (src == 2) ctl_.observe((float) t_draft, (float) ms(tv, te), nd, a, conf);
         if (dfl_ok && lk_len > 0 && src) gate_.seen(lk_len, src == 1, nd, a, ms(tc, clk::now()));
+        S.cool = gate_.cool; S.streak = gate_.streak;
         bool live = true;
         for (int j = 0; j < a && live; ++j) live = take(S, in[1 + j]);
         if (live) live = take(S, S.pend = next);
         after(s, live);
+        return 1 + a;
     }
 
     // ---- checkpoints (GlimmerEngine's regions and rules), a store a slot; the host RAM shared out over them
@@ -1502,9 +1643,13 @@ private:
     const double share_ = std::min(0.95, std::max(0.0, getenv("G9_DECODE_SHARE") ? atof(getenv("G9_DECODE_SHARE")) : 0.5));
     double owed_ = 0;                        // decode time owed for reading time spent, ms
     clk::time_point mark_;
-    GlLookGate gate_;                        // cycle()'s: lookup vs DFlash-2; how many drafts to verify
-    GlDflCtl ctl_;
-    const void * solo_ = nullptr;            // the reply they last began
+    GlLookGate gate_;                        // cycle()'s: lookup vs DFlash-2 (its back-off is the slot's: Slot::cool, streak)
+    GlDflCtl ctl_;                           // how many of DFlash-2's drafts to verify
+    const bool batch_spec_ = !getenv("G9_GL_BATCH_SPEC") || atoi(getenv("G9_GL_BATCH_SPEC")) != 0;   // drafts in shared passes
+    const bool slot_spec_ = !getenv("G9_GL_SLOT_SPEC") || atoi(getenv("G9_GL_SLOT_SPEC")) != 0;      // DFlash-2 for two replies at once
+    const int batch_cols_ = std::max(1, std::min(Glimmer::BMAX, getenv("G9_GL_BATCH_COLS") ? atoi(getenv("G9_GL_BATCH_COLS")) : 12));
+    DraftSwitch duo_;                        // two replies: 0 the shared pass, 1 DFlash-2's drafts besides; tokens a ms of both
+    int duo_id_[2] = {-1, -1};               // the requests it is about (LiveSlot::id_task)
     int k_ = 0;                              // rows_in: logits a row in ki_ / kv_ (0: argmax in ids_)
     std::vector<int32_t> ids_, ki_;
     std::vector<float> kv_, lg_;

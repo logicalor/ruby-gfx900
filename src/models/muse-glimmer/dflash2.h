@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -318,6 +319,13 @@ public:
     size_t weight_bytes() const;
     // VRAM besides the weights: pass buffers + logits; each context adds DFlash2Ctx::bytes()
     static size_t scratch_bytes(int64_t n_vocab);
+    // What the split over two cards (tsplit()) puts where, for the fit check (no card, no file: the shapes are the manifest's): off0:
+    // bytes of the weights and of scratch_bytes() that card 0 does not hold, card1: those card 1 holds (its halves, and its copy of what
+    // both have: norms, conv bases, mirrored buffers). Each context's ring is halved too. whole: the file's tensors, scratch_bytes()
+    // and one context. bf16: the published file (BF16 small matrices), else a TQ1_0 repack, whose conv projections are whole on both cards
+    struct Split { size_t off0 = 0, card1 = 0, whole = 0; };
+    static Split split_bytes(int64_t n_vocab, bool bf16 = true);
+    static bool split_on() { const char * v = getenv("G9_DFL_TS"); return !v || atoi(v) != 0; }   // wanted, where the target's lm head is split over two cards
     void set_stream(hipStream_t s) { st_ = s; }
     // optional: ingest chunks of >= 16 rows through the GEMM instead of matvecs, when the packed 16-column kernels are
     // off (not gfx900, G9_DFL_PK=0 or G9_MMQK_PK=0); with them, every Q4_K product of up to ING rows is one weight pass
@@ -338,16 +346,20 @@ public:
     // the rows that are projected. Returns the rows skipped at the front (only the last CAP rows reach the ring).
     static int ingest_plan(DFlash2Ctx & ctx, int & n, int & pos0);
 
-    // queue the draft of the block at pos (pos >= ctx.hi; == in the normal round): the anchor id_last there, MASK after
-    void draft_queue(DFlash2Ctx & ctx, int32_t id_last, int pos);
-    // wait for the stream, walk the lattice: up to n_max tokens into out (conf: the selector's probability of each)
+    // queue the draft of the block at pos (pos >= ctx.hi; == in the normal round): the anchor id_last there, MASK after.
+    // n_want (-1: Opts::n_max): the most drafts draft_finish will be asked for. The lm head and the selector run for the first 8 of the 15
+    // rows only when that is enough (G9_DFL_COMPACT_HEAD, default 1; 0: always 15): the same drafts and confidences, bit for bit, as
+    // a row's logits and its place in the lattice depend on the rows before it only
+    void draft_queue(DFlash2Ctx & ctx, int32_t id_last, int pos, int n_want = -1);
+    // wait for the stream, walk the lattice: up to n_max tokens (at most the rows queued) into out (conf: the selector's probability of each)
     int draft_finish(int32_t * out, float * conf = nullptr, int n_max = -1, float p_min = -1.0f);
     int draft(DFlash2Ctx & ctx, int32_t id_last, int pos, int32_t * out, float * conf = nullptr) {
         draft_queue(ctx, id_last, pos);
         return draft_finish(out, conf);
     }
-    // after draft_finish: the lattice of the last draft (host), for debugging / probabilistic walks
+    // after draft_finish: the lattice of the last draft (host), for debugging / probabilistic walks; its rows
     const dfl2::LatticeRow * lattice() const { return lat_h_; }
+    int lattice_rows() const { return n_head_; }
     void alloc_ctx(DFlash2Ctx & c);   // both rings now (else at the first ingest), so their addresses are settled
     void set_graphs(bool on);   // draft graphs off / on for this object (tests, A/B in one process)
     const float * hidden() const { return xn_.as<float>(); }   // [T][E] output_norm rows of the last draft (device)
@@ -410,7 +422,7 @@ private:
     DevBuf gate_;
     float * erow_h_ = nullptr;               // pinned: the anchor's embedding row
     dfl2::LatticeRow * lat_h_ = nullptr;     // pinned: the lattice of the last draft
-    int last_anchor_ = -1, pending_ = 0;
+    int last_anchor_ = -1, pending_ = 0, n_head_ = dfl2::P;   // n_head_: the last draft's lm head rows
 };
 
 } // namespace g9
