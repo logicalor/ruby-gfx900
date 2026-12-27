@@ -9,11 +9,122 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cctype>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <iterator>
 #include "gguf.h"
 
 namespace g9 {
 
+// ---------------------------------------------------------------- the template and its variables given at run time
+
+static bool read_text(const std::string & path, std::string & out) {
+    out.clear();
+    try {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return false;
+        out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    } catch (const std::exception &) { return false; }   // a directory opens, then throws on the read
+    if (out.compare(0, 3, "\xEF\xBB\xBF") == 0) out.erase(0, 3);   // a byte order mark would go into every prompt
+    return true;
+}
+
+std::string resolve_chat_template(const std::string & spec, bool is_file, std::string * label) {
+    if (label) label->clear();
+    if (spec.empty()) return "";
+    std::string out;
+    const bool text = !is_file && (spec.find('\n') != std::string::npos || spec.find("{{") != std::string::npos || spec.find("{%") != std::string::npos);
+    if (text) {
+        if (label) *label = "inline";
+        return spec;
+    }
+    if (read_text(spec, out)) {
+        if (out.empty()) throw std::runtime_error("the chat template file is empty: " + spec);
+        if (label) *label = spec;
+        return out;
+    }
+    // llama.cpp's Jinja path knows this one name; any other would be taken as a template that writes that name as the prompt
+    if (!is_file && spec == "chatml") {
+        if (label) *label = spec;
+        return spec;
+    }
+    throw std::runtime_error(is_file ? "cannot read the chat template file " + spec
+                                     : "the chat template must be Jinja text, a readable file or \"chatml\", not " + spec);
+}
+
+namespace {
+struct TemplateSettings {
+    std::mutex mu;
+    bool src_set = false, kw_set = false;   // by a call: the environment is not looked at
+    std::string src, label;
+    std::map<std::string, std::string> kw;
+};
+TemplateSettings & settings() { static TemplateSettings s; return s; }
+
+std::map<std::string, std::string> parse_kwargs(const std::string & text) {
+    std::map<std::string, std::string> kw;
+    if (text.empty()) return kw;
+    try {
+        const common_json j = common_json::parse(text);
+        if (!j.is_object()) throw std::invalid_argument("not a JSON object");
+        for (const auto & [k, v] : j.items()) {
+            if (k == "enable_thinking" && !v.is_boolean()) throw std::invalid_argument("enable_thinking must be true or false");
+            if (k == "reasoning_effort" && !v.is_string() && !v.is_number()) throw std::invalid_argument("reasoning_effort must be a string or a number");
+            kw[k] = v.dump();
+        }
+    } catch (const std::exception & e) { throw std::invalid_argument(std::string("the default chat_template_kwargs: ") + e.what()); }
+    return kw;
+}
+
+std::string template_override(std::string & label) {
+    TemplateSettings & s = settings();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (s.src_set) { label = s.label; return s.src; }
+    if (const char * f = getenv("G9_CHAT_TEMPLATE_FILE"); f && *f) return resolve_chat_template(f, true, &label);
+    if (const char * t = getenv("G9_CHAT_TEMPLATE"); t && *t) return resolve_chat_template(t, false, &label);
+    label.clear();
+    return "";
+}
+} // namespace
+
+void set_chat_template_override(const std::string & spec, bool is_file) {
+    std::string label;
+    const std::string src = resolve_chat_template(spec, is_file, &label);
+    TemplateSettings & s = settings();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.src_set = true; s.src = src; s.label = label;
+}
+
+void set_default_template_kwargs(const std::string & json_object) {
+    auto kw = parse_kwargs(json_object);
+    TemplateSettings & s = settings();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.kw_set = true; s.kw = std::move(kw);
+}
+
+std::map<std::string, std::string> default_template_kwargs() {
+    TemplateSettings & s = settings();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.kw_set) {
+        const char * e = getenv("G9_CHAT_TEMPLATE_KWARGS");
+        s.kw = parse_kwargs(e ? e : "");
+        s.kw_set = true;
+    }
+    return s.kw;
+}
+
+std::map<std::string, std::string> merge_template_kwargs(const std::map<std::string, std::string> & request) {
+    auto kw = default_template_kwargs();
+    for (const auto & r : request) kw[r.first] = r.second;
+    kw.erase("enable_thinking"); kw.erase("reasoning_effort");
+    return kw;
+}
+
 Text::Text(const std::string & path) {
+    std::string tmpl_label;   // first: a missing template file or bad kwargs stop the start before anything is loaded
+    std::string tmpl_src = template_override(tmpl_label);
+    (void) default_template_kwargs();
     static bool inited = false;
     if (!inited) { llama_backend_init(); llama_log_set([](ggml_log_level l, const char * t, void *) { if (l >= GGML_LOG_LEVEL_WARN) fputs(t, stderr); }, nullptr); inited = true; }
     llama_model_params mp = llama_model_default_params();
@@ -22,11 +133,12 @@ Text::Text(const std::string & path) {
     // (tokenizer.* keys, no arch prefix), and a vocab-only load reads nothing arch-specific, so load it as inkling2
     std::vector<llama_model_kv_override> ov;
     bool is_nemochonk = false;
+    std::string arch;
     {
         gguf_init_params gp = {true, nullptr};
         if (gguf_context * g = gguf_init_from_file(path.c_str(), gp)) {
             const int64_t k = gguf_find_key(g, "general.architecture");
-            const std::string arch = k < 0 ? "" : gguf_get_val_str(g, k);
+            arch = k < 0 ? "" : gguf_get_val_str(g, k);
             is_nemochonk = (arch == "nemochonk");
             if (arch == "inkling2_loop" || arch == "clef2" || is_nemochonk) {
                 llama_model_kv_override o{};
@@ -96,6 +208,30 @@ Text::Text(const std::string & path) {
             "{{- '[TOOL_RESULTS]' -}}{{- blocks(message.content) -}}{{- '[/TOOL_RESULTS]' -}}"
         "{%- endif -%}"
         "{%- endfor -%}";
+    if (!tmpl_src.empty() && arch == "muse-glimmer") {
+        fprintf(stderr, "g9: chat template override (%s) NOT used: Muse Glimmer's prompts come from its own renderer, not from a Jinja template\n", tmpl_label.c_str());
+        tmpl_src.clear();
+    } else if (!tmpl_src.empty() && is_nemochonk) {
+        // what llama.cpp picks its ministral3 handler by; without it the replies' [THINK] and [TOOL_CALLS] are not read
+        auto has = [&](const char * t) { return tmpl_src.find(t) != std::string::npos; };
+        if (!has("[SYSTEM_PROMPT]") || !has("[TOOL_CALLS]") || !has("[ARGS]") || has("[CALL_ID]")) {
+            fprintf(stderr, "g9: chat template override (%s) NOT used: NemoChonk keeps its built-in v15 template unless the override writes the same "
+                            "tags ([SYSTEM_PROMPT], [TOOL_CALLS]name[ARGS], no [CALL_ID])\n", tmpl_label.c_str());
+            tmpl_src.clear();
+        }
+    }
+    if (!tmpl_src.empty()) {   // asked for by name: a broken one stops the start, chatml would answer in the wrong format
+        try { tmpl_ = common_chat_templates_init(model_, tmpl_src).release(); }
+        catch (const std::exception & e) {
+            llama_model_free(model_);
+            throw std::runtime_error("the chat template override (" + tmpl_label + ") does not parse: " + e.what());
+        }
+        tmpl_label_ = tmpl_label;
+        fprintf(stderr, "g9: chat template override in use: %s (%zu bytes)\n", tmpl_label_.c_str(), tmpl_src.size());
+        if (arch.rfind("inkling2", 0) == 0 && !inkling_chat())
+            fprintf(stderr, "g9: warning: the template is not Inkling's (<|content_thinking|>, reasoning_effort): thinking and tool calls in replies are not read\n");
+        return;
+    }
     try {
         tmpl_ = common_chat_templates_init(model_, is_nemochonk ? k_nemochonk_tmpl : "").release();
     } catch (const std::exception & e) {
@@ -134,6 +270,10 @@ common_chat_params Text::chat_params(const std::vector<ChatMsg> & msgs, bool add
     }
     in.add_generation_prompt = add_gen;
     in.use_jinja = true;
+    in.chat_template_kwargs = merge_template_kwargs();
+    const auto def = default_template_kwargs();
+    if (const auto it = def.find("enable_thinking"); it != def.end() && it->second == "false") thinking = false;
+    if (const auto it = def.find("reasoning_effort"); it != def.end() && thinking) in.chat_template_kwargs["reasoning_effort"] = it->second;
     in.enable_thinking = thinking;
     if (!thinking && inkling_chat()) in.chat_template_kwargs["reasoning_effort"] = "0";   // the template ignores enable_thinking
     else if (!thinking && tmpl_ && common_chat_templates_source(tmpl_).find("[MODEL_SETTINGS]") != std::string::npos)
@@ -161,6 +301,7 @@ const std::vector<std::string> & Text::effort_values() const {
             in.add_generation_prompt = true;
             in.use_jinja = true;
             in.enable_thinking = e.second > 0;
+            in.chat_template_kwargs = merge_template_kwargs();
             in.chat_template_kwargs["reasoning_effort"] = std::string("\"") + e.first + "\"";
             try { common_chat_templates_apply(tmpl_, in); efforts_.push_back(e.first); } catch (const std::exception &) {}
         }
@@ -340,7 +481,7 @@ Sampler::Sampler(const SamplerParams & p, int n_vocab) : n_vocab_(n_vocab) {
     chain_ = llama_sampler_chain_init(llama_sampler_chain_default_params());
     if (p.penalties()) {   // first, so greedy / top-k see the penalised logits; accept() feeds it the reply's tokens
         pen_ = true;
-        llama_sampler_chain_add(chain_, llama_sampler_init_penalties(n_vocab, p.pen_last_n < 0 ? 1 << 16 : p.pen_last_n, p.rep_pen,
+        llama_sampler_chain_add(chain_, llama_sampler_init_penalties(n_vocab, p.pen_window(), p.rep_pen,
                                                                      p.freq_pen, p.pres_pen));
     }
     if (p.temp <= 0.f) {
@@ -355,13 +496,17 @@ Sampler::Sampler(const SamplerParams & p, int n_vocab) : n_vocab_(n_vocab) {
     }
     cand_.resize(sizeof(llama_token_data) * n_vocab);
     k_need_ = p.temp <= 0.f ? 1 : p.top_k > 0 && p.top_k <= 64 ? p.top_k : 0;
+    if (pen_ && k_need_ <= 48 && !getenv("G9_NO_TOPK")) pen_need_ = k_need_;   // topk_try / sample_top
+    if (pen_) win_max_ = (size_t) p.pen_window();
+    raise_ = win_max_ > 0 && !p.pen_lowers();
     if (getenv("G9_NO_TOPK") || pen_) k_need_ = 0;   // a penalty can drop a top-k token, so the chain needs them all
 }
 
-Sampler::~Sampler() { if (chain_) llama_sampler_free(chain_); if (gmr_) llama_sampler_free(gmr_); }
+Sampler::~Sampler() { drop_checkpoint(); if (chain_) llama_sampler_free(chain_); if (gmr_) llama_sampler_free(gmr_); }
 
 bool Sampler::set_tool_grammar(const Text & tx, const common_chat_params & p) {
     if (p.grammar.empty()) return false;
+    drop_checkpoint();
     if (!p.grammar_lazy) {   // response_format: the whole answer (after any thinking) follows the grammar
         gmr_ = llama_sampler_init_grammar(llama_model_get_vocab(tx.model()), p.grammar.c_str(), "root");
         if (!gmr_) { fprintf(stderr, "g9: the response_format grammar did not parse: sampling without it\n"); return false; }
@@ -453,6 +598,47 @@ int32_t Sampler::sample_topk(const int32_t * ids, const float * vals, int k) {
     return ctr_ ? draw_ctr(a) : a.data[a.selected].id;
 }
 
+int Sampler::topk_try(int rows) const {
+    if (!pen_need_) return k_need_;
+    const int k = std::min({64, 3 * pen_need_ + 13, 512 / std::max(1, rows)});
+    return k > pen_need_ ? k : 0;
+}
+
+bool Sampler::pen_ids(const int32_t * next, int n, int max, std::vector<int32_t> & ids) const {
+    ids.clear();
+    if (!raise_) return true;
+    if ((int) win_n_.size() + n > max) return false;
+    for (const auto & w : win_n_) ids.push_back(w.first);
+    for (int i = 0; i < n; ++i) if (std::find(ids.begin(), ids.end(), next[i]) == ids.end()) ids.push_back(next[i]);
+    return true;
+}
+
+bool Sampler::sample_top(const int32_t * ids, const float * vals, int k, const int32_t * xi, const float * xv, int nx, int32_t & tok) {
+    if (!pen_) { tok = sample_topk(ids, vals, k); return true; }
+    if (!pen_need_ || k <= pen_need_) return false;
+    const float low = vals[k - 1];   // no unlisted token is above
+    top_i_.assign(ids, ids + k); top_v_.assign(vals, vals + k);
+    for (int i = 0; i < nx; ++i) {
+        if (!std::isfinite(xv[i])) return false;
+        if (xv[i] < low || (xv[i] == low && std::find(ids, ids + k, xi[i]) == ids + k)) { top_i_.push_back(xi[i]); top_v_.push_back(xv[i]); }
+    }
+    const int n = (int) top_i_.size();
+    auto * c = (llama_token_data *) cand_.data();
+    for (int i = 0; i < n; ++i) c[i] = {top_i_[i], top_v_[i], 0.f};
+    llama_token_data_array a{c, (size_t) n, -1, false};
+    llama_sampler_apply(llama_sampler_chain_get(chain_, 0), &a);   // the penalties alone; it keeps no trace of the call
+    pen_v_.resize(n);
+    for (int i = 0; i < n; ++i) {
+        if (!std::isfinite(top_v_[i]) || !std::isfinite(c[i].logit)) return false;
+        pen_v_[i] = c[i].logit;
+    }
+    std::partial_sort(pen_v_.begin(), pen_v_.begin() + pen_need_ + 1, pen_v_.end(), std::greater<float>());
+    if (!(pen_v_[pen_need_ - 1] > low)) return false;   // the lowest logit kept: above every unlisted token
+    for (int i = 0; i < pen_need_; ++i) if (!(pen_v_[i] > pen_v_[i + 1])) return false;   // a tie: top_p's cut depends on the order
+    tok = sample_topk(top_i_.data(), top_v_.data(), n);
+    return true;
+}
+
 static uint64_t mix64(uint64_t x) {   // splitmix64's finaliser
     x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull;
     x ^= x >> 27; x *= 0x94D049BB133111EBull;
@@ -492,7 +678,9 @@ bool Sampler::release_if_cut(int32_t wanted) {
         if (t.compare(0, std::min(t.size(), n.size()), n, 0, std::min(t.size(), n.size())) == 0) return false;
     }
     fprintf(stderr, "g9: a parameter value holds a </parameter> line: tool-call grammar off for this reply\n");
-    llama_sampler_free(gmr_);
+    if (ck_.on && ck_.released < 0) ck_.released = (int) ck_.toks.size();
+    if (ck_.on && !ck_.gmr_kept) { ck_.gmr = gmr_; ck_.gmr_kept = true; }   // a rollback brings it back
+    else llama_sampler_free(gmr_);
     gmr_ = nullptr;
     return true;
 }
@@ -500,9 +688,10 @@ bool Sampler::release_if_cut(int32_t wanted) {
 // G9_PEN_ONCE (default 1): the penalties see each reply token once. 2.1.2 fed it to the chain twice when penalties were
 // set (here and at the end), so frequency_penalty acted twice as strong and repeat_last_n covered half the tokens.
 // 0: as 2.1.2.
-static bool pen_once() { static const bool on = !getenv("G9_PEN_ONCE") || atoi(getenv("G9_PEN_ONCE")) != 0; return on; }
+bool Sampler::pen_once() { static const bool on = !getenv("G9_PEN_ONCE") || atoi(getenv("G9_PEN_ONCE")) != 0; return on; }
 
 void Sampler::accept(int32_t tok) {
+    if (ck_.on) ck_.toks.push_back(tok);
     if (pen_ && !pen_once()) llama_sampler_accept(chain_, tok);
     if (gmr_) {
         tail_ += tx_->piece(tok, true);
@@ -513,13 +702,75 @@ void Sampler::accept(int32_t tok) {
         else if (tok == think_start_) { in_think_ = true; think_first_ = false; }
         else if (!in_think_ && allowed(tok)) {
             think_first_ = false;
+            if (ck_.on && !ck_.gmr_kept) { ck_.gmr = llama_sampler_clone(gmr_); ck_.gmr_kept = true; }
             try { llama_sampler_accept(gmr_, tok); }
             catch (const std::exception & e) { fprintf(stderr, "g9: tool-call grammar dropped: %s\n", e.what()); llama_sampler_free(gmr_); gmr_ = nullptr; }
         }
     }
     llama_sampler_accept(chain_, tok);
+    if (win_max_) for (int i = pen_once() ? 1 : 2; i > 0; --i) {
+        hist_.push_back(tok); ++win_n_[tok];
+        if (hist_.size() <= win_max_) continue;
+        const auto it = win_n_.find(hist_[hist_.size() - 1 - win_max_]);
+        if (!--it->second) win_n_.erase(it);
+    }
     ++pos_;
     att_ = 0;
+}
+
+void Sampler::drop_checkpoint() {
+    if (ck_.gmr) llama_sampler_free(ck_.gmr);
+    ck_ = Checkpoint();
+}
+
+void Sampler::checkpoint() {
+    drop_checkpoint();
+    ck_.on = true;
+    ck_.in_think = in_think_; ck_.think_first = think_first_;
+    ck_.n_hist = hist_.size();
+    ck_.pos = pos_; ck_.att = att_;
+    ck_.tail = tail_;
+}
+
+void Sampler::unwind_penalties(size_t n) {
+    const size_t e = hist_.size(), W = win_max_;
+    if (n >= e) return;
+    const size_t a = e > W ? e - W : 0, b = n > W ? n - W : 0;   // where the window starts now, and where it did
+    for (size_t i = std::max(a, n); i < e; ++i) {
+        const auto it = win_n_.find(hist_[i]);
+        if (!--it->second) win_n_.erase(it);
+    }
+    for (size_t i = b; i < std::min(a, n); ++i) ++win_n_[hist_[i]];   // tokens the undone ones had pushed out
+    hist_.resize(n);
+    llama_sampler * pen = llama_sampler_chain_get(chain_, 0);
+    llama_sampler_reset(pen);
+    for (size_t i = b; i < n; ++i) llama_sampler_accept(pen, hist_[i]);
+}
+
+void Sampler::rollback(int keep) {
+    if (!ck_.on) throw std::logic_error("Sampler::rollback without a checkpoint");
+    if (keep < 0 || keep > (int) ck_.toks.size()) throw std::logic_error("Sampler::rollback: more tokens to keep than were accepted since the checkpoint");
+    if (keep == (int) ck_.toks.size() && ck_.released < keep) {   // nothing to undo but draws
+        att_ = keep ? 0 : ck_.att;
+        drop_checkpoint();
+        return;
+    }
+    const std::vector<int32_t> toks(ck_.toks.begin(), ck_.toks.begin() + keep);
+    const int released = ck_.released;
+    if (win_max_) unwind_penalties(ck_.n_hist);
+    if (ck_.gmr_kept) {
+        if (gmr_) llama_sampler_free(gmr_);
+        gmr_ = ck_.gmr;
+        ck_.gmr = nullptr;
+    }
+    in_think_ = ck_.in_think; think_first_ = ck_.think_first;
+    pos_ = ck_.pos; att_ = ck_.att;
+    tail_ = ck_.tail;
+    drop_checkpoint();
+    for (int i = 0; i < keep; ++i) {
+        if (i == released && gmr_) { llama_sampler_free(gmr_); gmr_ = nullptr; }
+        accept(toks[i]);
+    }
 }
 
 } // namespace g9

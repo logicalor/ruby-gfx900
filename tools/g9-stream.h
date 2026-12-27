@@ -39,6 +39,14 @@ inline bool trim_new_stop(std::string & text, size_t old_size, const std::vector
     return true;
 }
 
+// One server-sent event with a name (Anthropic Messages, OpenAI Responses). data: one line of JSON.
+inline std::string sse_event(const std::string & name, const std::string & data) { return "event: " + name + "\ndata: " + data + "\n\n"; }
+
+// KeepAlive's ping for /v1/responses: an event, not a comment line. Codex counts events, not bytes, and gives up on a
+// stream that has none for five minutes. It carries no sequence_number: it is sent from the ping's own thread, between
+// any two events of the reply.
+inline const std::string & resp_keepalive() { static const std::string s = sse_event("keepalive", "{\"type\":\"keepalive\"}"); return s; }
+
 // A streamed reply says nothing while the prompt is read (minutes for a long chat) or waits behind another request, and
 // clients give up on a silent connection. After `every` without a write, an SSE comment line is sent (clients ignore it).
 // All writes of the stream go through write(), so the two threads never interleave. `ping` is what is written (an API

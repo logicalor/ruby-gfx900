@@ -42,7 +42,7 @@ import ruby
 EMBED_PATHS = {"/v1/embeddings", "/embeddings"}
 RERANK_PATHS = {"/v1/rerank", "/rerank", "/v1/reranking", "/reranking"}
 CHAT_PATHS = {"/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions", "/v1/messages",
-              "/api/chat", "/api/generate"}
+              "/v1/responses", "/v1/responses/input_tokens", "/api/chat", "/api/generate"}
 WANT = {"embed": "an embedding", "rerank": "a reranker", "chat": "a chat"}
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
        "transfer-encoding", "upgrade", "content-length", "host", "authorization", "x-api-key"}

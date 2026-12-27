@@ -10,6 +10,11 @@
 #   API_KEY  require "Authorization: Bearer <key>" (recommended if the port is reachable from other machines)
 #   ALIAS    model name shown on /v1/models (default: the file name)
 #   MMPROJ   vision projector GGUF in /models (or a full path): accept images
+#   CHAT_TEMPLATE_FILE    a Jinja chat template (file in /models, or a full path) in place of the model's own
+#   CHAT_TEMPLATE         the same as Jinja text, a file's path, or "chatml"; CHAT_TEMPLATE_FILE wins when both are set
+#   CHAT_TEMPLATE_KWARGS  default chat_template_kwargs, a JSON object, e.g. '{"preserve_thinking":true}'
+#            The three also work as G9_CHAT_TEMPLATE_FILE, G9_CHAT_TEMPLATE, G9_CHAT_TEMPLATE_KWARGS, which win over the short
+#            names. Muse Glimmer has no Jinja template: they are not used there (the log says so).
 #   EMBED    embedding GGUF in /models (or a full path): /v1/embeddings (Qwen3-Embedding); off when unset
 #   RERANK   reranker GGUF in /models (or a full path): /v1/rerank (Qwen3-Reranker); off when unset
 #   EMBED_CTX  the most tokens a text may have for EMBED / RERANK (default 8192)
@@ -79,6 +84,20 @@ if [ -n "$MMPROJ" ]; then
     case "$MMPROJ" in /*) P="$MMPROJ" ;; *) P="/models/$MMPROJ" ;; esac
     [ -f "$P" ] || { echo "ruby: $P not found" >&2; exit 1; }
     set -- "$@" --mmproj "$P"
+fi
+# the chat template goes to the engine by environment (src/text/text.h); a --chat-template flag in ARGS wins over it
+T="${G9_CHAT_TEMPLATE_FILE:-$CHAT_TEMPLATE_FILE}"
+unset G9_CHAT_TEMPLATE_FILE
+if [ -n "$T" ]; then
+    case "$T" in /*) ;; *) T="/models/$T" ;; esac
+    { [ -f "$T" ] && [ -r "$T" ]; } || { echo "ruby: $T (CHAT_TEMPLATE_FILE) not found or not readable" >&2; exit 1; }
+    export G9_CHAT_TEMPLATE_FILE="$T"
+    unset G9_CHAT_TEMPLATE
+elif [ -n "${G9_CHAT_TEMPLATE:-$CHAT_TEMPLATE}" ]; then
+    export G9_CHAT_TEMPLATE="${G9_CHAT_TEMPLATE:-$CHAT_TEMPLATE}"
+fi
+if [ -n "${G9_CHAT_TEMPLATE_KWARGS:-$CHAT_TEMPLATE_KWARGS}" ]; then
+    export G9_CHAT_TEMPLATE_KWARGS="${G9_CHAT_TEMPLATE_KWARGS:-$CHAT_TEMPLATE_KWARGS}"
 fi
 if [ -n "$API_KEY" ]; then
     printf '%s' "$API_KEY" > /tmp/.api-key
