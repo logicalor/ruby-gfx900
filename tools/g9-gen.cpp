@@ -1,5 +1,6 @@
 // g9-gen MODEL.gguf [-p PROMPT] [--chat] [--no-think] [-n N] [--temp T] [--top-k K] [--top-p P] [--seed S] [--ctx N] [--show-prompt]
-// Generate text with our engine (plain decode graph). --chat wraps PROMPT as a user turn with the model's template.
+//                 [--chat-template TEXT|FILE|chatml | --chat-template-file F] [--chat-template-kwargs JSON]
+// Generate text with our engine (plain decode graph). --chat wraps PROMPT as a user turn with the model's template, or the one given.
 // Prints prefill and decode speed (prefill is token-at-a-time until the prefill GEMM lands).
 // Parity checks: --check-n (check passes of every width against decode(), bit for bit) with G9_LOGIT_HASH=1 (one hash of the decode() logits: Qwen,
 // NemoChonk, Muse Glimmer); --mtp with G9_MTP_VERIFY_CHECK=1 (Qwen: a hash of the logits of the real MTP check passes) or 2 (also runs a wrong
@@ -25,6 +26,7 @@
 #include "chat.h"
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <sys/stat.h>
 #include <sstream>
 #include <cstdio>
@@ -359,6 +361,7 @@ int main(int argc, char ** argv) {
     bool kv_q8 = false, kv_host = false, pfile = false, lookup = false;
     int dfl_n_max = 15;
     SamplerParams sp;
+    std::optional<std::string> tmpl, tmpl_file, tmpl_kwargs;   // --chat-template, --chat-template-file, --chat-template-kwargs
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() { return std::string(argv[++i]); };
@@ -371,6 +374,10 @@ int main(int argc, char ** argv) {
         else if (a == "--kv-host") kv_host = true;   // qwen4exp: K / V in host RAM, a VRAM cache of the selected blocks
         else if (a == "--chat") chat = true;
         else if (a == "--no-think") think = false;
+        else if (a == "--chat-template" || a == "--chat-template-file" || a == "--chat-template-kwargs") {   // as g9-server's
+            if (i + 1 >= argc) { fprintf(stderr, "g9-gen: %s needs a value\n", a.c_str()); return 1; }
+            (a == "--chat-template" ? tmpl : a == "--chat-template-file" ? tmpl_file : tmpl_kwargs) = next();
+        }
         else if (a == "--show-prompt") show = true;
         else if (a == "-n") n_gen = std::stoi(next());
         else if (a == "--mtp") { const std::string v = next(); mtp_d = v == "auto" ? -2 : std::stoi(v); }   // MTP draft depth 1..4 (greedy)
@@ -398,7 +405,17 @@ int main(int argc, char ** argv) {
         else if (a == "--lookup") lookup = true;   // Glimmer: prompt-lookup drafts verified by forward_n (up to 24 columns); NemoChonk: by verify_n
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
-    Text tx(argv[1]);
+    std::unique_ptr<Text> txp;
+    try {   // a flag wins over G9_CHAT_TEMPLATE_FILE, G9_CHAT_TEMPLATE and G9_CHAT_TEMPLATE_KWARGS, a file over a text
+        const auto env = [](const char * k) { const char * v = getenv(k); return std::string(v ? v : ""); };
+        if (tmpl_file) set_chat_template_override(*tmpl_file, true);
+        else if (tmpl) set_chat_template_override(*tmpl);
+        else if (const std::string v = env("G9_CHAT_TEMPLATE_FILE"); !v.empty()) set_chat_template_override(v, true);
+        else if (const std::string t = env("G9_CHAT_TEMPLATE"); !t.empty()) set_chat_template_override(t);
+        set_default_template_kwargs(tmpl_kwargs ? *tmpl_kwargs : env("G9_CHAT_TEMPLATE_KWARGS"));
+        txp = std::make_unique<Text>(argv[1]);
+    } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
+    Text & tx = *txp;
     std::vector<int32_t> toks;
     std::string rendered;
     if (chat) toks = tx.chat_tokens({{"user", prompt}}, true, think, &rendered);

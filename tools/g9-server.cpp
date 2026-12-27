@@ -1,10 +1,11 @@
 // g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D] [--mtp-file F] [--alias NAME] [--no-think]
 //                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]
 //                 [--video-fps F] [--video-max-frames N] [--video-dir DIR]
+//                 [--chat-template TEXT|FILE|chatml | --chat-template-file F] [--chat-template-kwargs JSON]
 // Listens on 127.0.0.1 unless --host says otherwise; with an API key every route but /health needs "Authorization: Bearer KEY".
 // OpenAI-compatible HTTP server on ruby: GET /health, GET /metrics, GET /v1/models, POST /v1/chat/completions (streaming SSE and
-// not). Chat template, tool calls and the reasoning split come from llama.cpp common/chat (Jinja + its output parser
-// + its streaming diffs), so they behave as in llama-server. --slots N (default 1): up to N requests decode at once,
+// not), POST /v1/responses (OpenAI Responses, stateless: Codex CLI) and /v1/responses/input_tokens. Chat template, tool
+// calls and the reasoning split come from llama.cpp common/chat (Jinja + its output parser + its streaming diffs), so they behave as in llama-server. --slots N (default 1): up to N requests decode at once,
 // each in its own slot with its own KV cache of --ctx tokens (so N x the KV memory), batched in steps of at most
 // --batch-max columns (default 4; Qwen4: the slot count, up to 8); more wait. Throughput is best at up to 4 slots
 // (Qwen4: up to 8). A slot keeps its tokens; a request
@@ -34,7 +35,8 @@
 // NemoChonk files (arch nemochonk) run on NemoEngine: one slot, one card or several (G9_RSPLIT=a,b[,...]), text only, --kv f16, q8_0 or
 // rotor4 (or G9_KV). Lossless speculative decoding, greedy and sampled: copies from the context and from earlier replies
 // (G9_LOOKUP_STRIP, G9_NGRAM_STACK), else drafts of the MTP block in --mtp-file or in the one mtp-*.gguf next to the model
-// (--mtp auto, the default: 3 a cycle; --mtp 0: no drafts of either kind).
+// (--mtp auto, the default: 3 a cycle; --mtp 0: no drafts of either kind). Prompt checkpoints, --sys-checkpoint, --edit-checkpoint and
+// --chat-resume as for Qwen, on any number of cards.
 // --cards LIST (or G9_CARDS): replicas of the model behind one server, each request on one of them (class Cards). a,b: a whole model on
 // each card (Qwen). 'a,b;c,d': a model split over the cards of each group (Qwen4 and NemoChonk: G9_RSPLIT, Muse Glimmer and Qwen3.8-27B:
 // G9_TSPLIT; the group takes the variable's place). --slots N: N in all, shared out over the replicas.
@@ -80,6 +82,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 #include <cmath>
@@ -440,6 +443,12 @@ static bool ckpt_drop_past() { static const bool on = !getenv("G9_CKPT_DROP_PAST
 // request as cancelled. 0: the prompt is read to its end (2.1.2).
 static bool ink_gone() { static const bool on = !getenv("G9_INK_GONE") || atoi(getenv("G9_INK_GONE")) != 0; return on; }
 struct ReadGone : std::runtime_error { ReadGone() : std::runtime_error("client gone") {} };
+// G9_PEN_MTP (default 1): a Qwen request with a repeat, presence or frequency penalty keeps its MTP and lookup drafts. The sampler draws
+// from row after row of the verify, each draft it keeps in the penalties' window before the next draw, as plain decode does, so the
+// text is plain decode's. It works on a row's largest logits and (penalties that raise some) those of the window's tokens
+// (Sampler::sample_top, Qwen35::gather_rows), and on the whole row where they do not settle the token. 0: such a request decodes
+// plainly, a whole row a token (2.1.2).
+static bool pen_mtp() { static const bool on = !getenv("G9_PEN_MTP") || atoi(getenv("G9_PEN_MTP")) != 0; return on; }
 static size_t vision_vram = 0;   // --mmproj: what the vision model will take of the card, loaded after the engine
 static int chat_resume_min = 512;
 
@@ -493,7 +502,7 @@ public:
         if (mtp_d_ > 0 && !m_->has_mtp()) { fprintf(stderr, "g9-server: no MTP head: --mtp off\n"); mtp_d_ = 0; }
         if (draft_vocab > 0) m_->mtp_vocab = draft_vocab;   // the draft lm_head scores only ids 0 .. N - 1 (the verify is exact)
         S_.resize(n_slots);
-        if (m_->cfg().qwen4 && mtp_d_ > 0) {   // what one slot read or wrote, all draft from
+        if (copies() && mtp_d_ > 0) {   // what one slot read or wrote, all draft from
             const auto pools = std::make_shared<NgramPools>();
             for (auto & S : S_) S.stack.share(pools);
         }
@@ -653,9 +662,10 @@ private:
         DraftStop stop;                           // a head file's: how far to draft
         SpecCtl ctl;                              // MTP: depth and lookup drafts (spec_ctl.h)
         LookupIndex ix;                           // cur's tokens, for the long lookups
-        NgramStack stack;                         // Qwen4: the copy this reply is making, then what earlier replies held
-        bool learn = false;                       // Qwen4: stack follows cur
-        CopyCtl::Reply copy;                      // dense models: this reply's copied stretches
+        NgramStack stack;                         // Qwen4: the copy this reply is making, then what earlier replies held; dense: the latter
+        bool learn = false;                       // stack follows cur
+        bool pooled = false;                      // dense models: the last lookup's tokens are from the tables, not from the text
+        CopyCtl::Reply copy[2];                   // dense models: this reply's copied stretches, [1] those from the tables (they break more often)
         std::unique_ptr<Sampler> smp;
         int max_new = 0;
         size_t maxstop = 0;
@@ -738,7 +748,7 @@ private:
         const double wait = std::max(0.0, std::chrono::duration<double>(S.t1 - j.t_in).count() - o.t_prompt - j.t_gen0);
         fprintf(stderr, "g9-server: slot %d: waited %.2f s, read %.2f s, wrote %.2f s: prompt %d (%d reused), %d generated (%s), %.1f tok/s, %s%s",
                 s, wait, o.t_prompt, o.t_gen, o.n_prompt, o.n_reused, o.n_gen, o.finish.c_str(), o.t_gen > 0 ? o.n_gen / o.t_gen : 0.0,
-                S.mode == 0 ? "plain" : S.mode == 1 ? "greedy" : "sampled", S.mode && !o.cycles ? " (MTP off: shared)" : "");
+                S.mode == 0 ? "plain" : j.r.sp.temp <= 0.f ? "greedy" : "sampled", S.mode && !o.cycles ? " (MTP off: shared)" : "");
         if (o.cycles) fprintf(stderr, ", %d MTP cycles (%.2f drafts accepted a cycle)", o.cycles, (double) o.accepted / o.cycles);
         if (prof_ && pf_steps_) fprintf(stderr, "; engine since last: %d plain steps (mean width %.2f), decode %.1f ms, pick %.1f ms, emit %.1f ms a step",
                                         pf_steps_, (double) pf_cols_ / pf_steps_, pf_dec_ / pf_steps_, pf_pick_ / pf_steps_, pf_emit_ / pf_steps_);
@@ -772,22 +782,48 @@ private:
         const int n = allowed_row(S, row, ki, kv);
         return n ? S.smp->sample_topk(ki.data(), kv.data(), n) : t;
     }
+    // what slot S's sampler needs of n logits rows (device, n_vocab apart), for draw()
+    struct Rows {
+        const float * L = nullptr;
+        int K = 0;                       // the largest logits of each row; 0: whole rows
+        std::vector<int32_t> ki, xi;     // [n][K]; penalties that raise logits: the tokens they can raise
+        std::vector<float> kv, lg;
+        const float * xv = nullptr;      // [n][xi.size()], the model's buffer: until its next gather_rows
+    };
+    // next (nd): the drafts before the rows, which join the penalties' window as they are accepted
+    Rows fetch(Slot & S, const float * L, int n, const int32_t * next, int nd) {
+        Qwen35 & m = *m_;
+        Rows R;
+        R.L = L;
+        R.K = pen_mtp() ? S.smp->topk_try(n) : S.smp->topk_needed();
+        if (R.K && S.job->r.sp.penalties()) {
+            if (!S.smp->pen_ids(next, nd, Qwen35::GATHER, R.xi)) R.K = 0;
+            else if (!R.xi.empty() && !(R.xv = m.gather_rows(L, m.n_vocab(), n, R.xi.data(), (int) R.xi.size()))) R.K = 0;
+        }
+        if (R.K) {   // waits for the gathered ones too
+            R.ki.resize((size_t) n * R.K); R.kv.resize((size_t) n * R.K);
+            m.topk_rows(L, m.n_vocab(), n, R.K, R.ki.data(), R.kv.data());
+        }
+        return R;
+    }
+    // the sampler's own draw from row r, as plain decode makes it (not accepted yet)
+    int32_t draw(Slot & S, Rows & R, int r) {
+        const float * row = R.L + (size_t) r * m_->n_vocab();
+        const size_t k = (size_t) r * R.K, nx = R.xi.size();
+        int32_t t = -1;
+        if (!R.K || !S.smp->sample_top(&R.ki[k], &R.kv[k], R.K, R.xi.data(), nx ? R.xv + r * nx : nullptr, (int) nx, t)) {
+            R.lg.resize(m_->n_vocab());
+            m_->row_to_host(row, R.lg.data());
+            t = S.smp->sample(R.lg.data());
+        }
+        return constrain(S, t, row);
+    }
     // the next token from logits row `row` (device) for a slot decoding plainly
     int32_t pick(Slot & S, const float * row) {
         Qwen35 & m = *m_;
         if (S.mode == 1) { int32_t y; float v; m.topk_rows(row, 0, 1, 1, &y, &v); y = constrain(S, y, row); S.smp->accept(y); return y; }   // greedy, as the MTP verify
-        const int K = S.smp->topk_needed();
-        int32_t t;
-        if (K) {
-            std::vector<int32_t> ki(K); std::vector<float> kv(K);
-            m.topk_rows(row, 0, 1, K, ki.data(), kv.data());
-            t = S.smp->sample_topk(ki.data(), kv.data(), K);
-        } else {
-            std::vector<float> lg(m.n_vocab());
-            m.row_to_host(row, lg.data());
-            t = S.smp->sample(lg.data());
-        }
-        t = constrain(S, t, row);
+        Rows R = fetch(S, row, 1, nullptr, 0);
+        const int32_t t = draw(S, R, 0);
         S.smp->accept(t);
         return t;
     }
@@ -959,8 +995,9 @@ private:
         const std::vector<int32_t> & T = j.T;
         Qwen35 & m = *m_;
         m.use_slot(s);
-        // penalties: plain sampling (the MTP paths pick from the logits without the sampler chain)
-        S.mode = j.r.sp.penalties() ? 0 : mtp_d_ > 0 && j.r.sp.temp <= 0.f ? 1 : mtp_d_ > 0 && !getenv("G9_NO_SMTP") ? 2 : 0;
+        // mode 1 takes the device's top-1, which knows no penalties: with them greedy replies draw from the sampler too (mode 2)
+        const bool pen = j.r.sp.penalties();
+        S.mode = mtp_d_ <= 0 || (pen && !pen_mtp()) ? 0 : j.r.sp.temp <= 0.f && !pen ? 1 : !getenv("G9_NO_SMTP") ? 2 : 0;
         if (j.resume_sampler) S.smp = std::move(j.resume_sampler);
         else {
             S.smp = std::make_unique<Sampler>(j.r.sp, m.n_vocab());
@@ -968,9 +1005,9 @@ private:
         }
         S.bl_ok = mtp_d_ > 0;
         S.ctl = SpecCtl();
-        S.copy = CopyCtl::Reply();
+        S.copy[0] = S.copy[1] = CopyCtl::Reply();
         static const bool lk_on = !getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0;
-        S.learn = S.bl_ok && lk_on && m.cfg().qwen4;
+        S.learn = S.bl_ok && lk_on && copies();
         if (S.learn) S.stack.begin_reply(S.cur, j.alt.tok);
         if (S.bl_ok) S.ix.sync(S.cur);
         S.lk_run = false;
@@ -1024,22 +1061,28 @@ private:
 
     // the long lookup of slot S's tokens then y (nh of them), in those tokens or in the request's numbered lines without
     // their numbers (Job::alt, lookup_strip): Qwen4's follows its copies (LookupTrail) and, without a match there, takes what
-    // the slots have read and written before (NgramStack; G9_NGRAM_STACK=0: LookupTrail alone), a dense model's takes the longest match
+    // the slots have read and written before (NgramStack; G9_NGRAM_STACK=0: LookupTrail alone), a dense model's takes the longest
+    // match, else the same tables (S.pooled then; G9_NGRAM_STACK=0: nothing)
     int lk_find(Slot & S, int nh, int32_t * out, int nmax, int & c) const {
         auto h = [&](int i) { return i < nh - 1 ? S.cur[i] : S.y; };
         S.ix.extend(S.cur);
+        S.pooled = false;
         if (m_->cfg().qwen4) return S.stack.offer_stacked(S.ix, S.job->alt, h, nh, out, nmax, c);
         int at = -1;
-        const int len = LookupCtl::find_ix(S.ix, true, h, nh, out, nmax, c, at);
-        if (S.job->alt.tok.empty() || len >= LookupCtl::CAP) return len;
-        int32_t o2[Qwen35::NMAX];
-        int c2 = 0;
-        const int l2 = LookupCtl::find_ix(S.job->alt, false, h, nh, o2, std::min(nmax, (int) Qwen35::NMAX), c2, at);
-        if (l2 <= len) return len;
-        std::copy(o2, o2 + c2, out);
-        c = c2;
-        return l2;
+        int len = LookupCtl::find_ix(S.ix, true, h, nh, out, nmax, c, at);
+        if (!S.job->alt.tok.empty() && len < LookupCtl::CAP) {
+            int32_t o2[Qwen35::NMAX];
+            int c2 = 0;
+            const int l2 = LookupCtl::find_ix(S.job->alt, false, h, nh, o2, std::min(nmax, (int) Qwen35::NMAX), c2, at);
+            if (l2 > len) { std::copy(o2, o2 + c2, out); c = c2; len = l2; }
+        }
+        if (len > 0 && c > 0) return len;
+        const int lp = S.learn ? S.stack.offer_pools(h, nh, out, nmax, c) : 0;
+        S.pooled = lp > 0;
+        return lp;
     }
+    // does the model draft from copies at all: Qwen4 and the dense ones
+    bool copies() const { return mc_.qwen.qwen4 || !mc_.qwen.moe; }
     // one MTP cycle for slot s (greedy: mode 1, sampled: mode 2), the only active slot
     void mtp_cycle(int s) {
         Slot & S = S_[s];
@@ -1135,8 +1178,8 @@ private:
             const int len = lk_find(S, nh, nd.data(), LKFIRST, lc);
             if (len > 0 && lc > 0 && m.n_past() + lc + 1 < n_ctx_) lb = LookupCtl::bucket(len);
             if (dense) {
-                S.copy.score([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh);
-                if (lb >= 0) S.copy.match(nd.data(), lc, nh);
+                for (auto & r : S.copy) r.score([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh);
+                if (lb >= 0) S.copy[S.pooled].match(nd.data(), lc, nh);
             }
         }
         const auto p1 = clk::now();
@@ -1148,7 +1191,7 @@ private:
         const int32_t md0 = d0 ? d[0] : -1;
         ng = ctl.take(ng, nd.data(), md0);
         if (lb >= 0 && nd[0] != md0) lb = -1;   // the head disagrees: no offer
-        if (lb >= 0 && dense) ng = cpc_.pick(S.copy, lc, Dmax);
+        if (lb >= 0 && dense) ng = cpc_.pick(S.copy[S.pooled], lc, Dmax);
         else if (lb >= 0 && lkc_.pick(lb)) { ng = lc; S.lk_run = true; }
         if (ng > 0) std::copy(nd.begin(), nd.begin() + ng, d.begin());
         int dd = ng > 0 ? ng : more > 0;
@@ -1227,12 +1270,17 @@ private:
         SpecCtl & ctl = S.ctl;
         Qwen35 & m = *m_;
         const int V = m.n_vocab(), c0 = std::max(0, col);
-        std::vector<int32_t> ys(D + 1);
-        std::vector<float> vs(D + 1);
         const float * const L0 = m.logits_n(c0);
         int a = 0;
         int32_t nxt = -1;
+        // the sampler accepts this cycle's drafts before the reply takes them, and the thinking may reach its budget at one of
+        // them (emit): the ones past it are then taken back, or they would stay in the penalties' window and shift each later draw's index
+        const Job & jb = *S.job;
+        const bool may_wrap = jb.think_budget > 0 && (jb.in_think || std::find(d.begin(), d.begin() + D, jb.r.think_start) != d.begin() + D);
+        if (may_wrap) S.smp->checkpoint();
         if (S.mode == 1) {
+            std::vector<int32_t> ys(D + 1);
+            std::vector<float> vs(D + 1);
             m.topk_rows(L0, V, D + 1, 1, ys.data(), vs.data());
             const float * L = L0;
             for (; a < D; ++a) {
@@ -1243,28 +1291,13 @@ private:
             nxt = a < D ? ys[a] : constrain(S, ys[D], L + (size_t) D * V);
             S.smp->accept(nxt);
         } else {   // sampled MTP: draft k kept only when it is the sampler's own draw at that index (as plain decode)
-            const int K = S.smp->topk_needed();
-            std::vector<int32_t> ki((size_t) (D + 1) * K);
-            std::vector<float> kv((size_t) (D + 1) * K), lg;
-            const float * L = L0;
-            if (K) m.topk_rows(L, V, D + 1, K, ki.data(), kv.data());
-            auto target = [&](int r) {
-                const float * row = L + (size_t) r * V;
-                int32_t t;
-                if (K) t = S.smp->sample_topk(&ki[(size_t) r * K], &kv[(size_t) r * K], K);
-                else {
-                    lg.resize(V);
-                    m.row_to_host(row, lg.data());
-                    t = S.smp->sample(lg.data());
-                }
-                return constrain(S, t, row);
-            };
+            Rows R = fetch(S, L0, D + 1, d.data(), D);
             for (; a < D; ++a) {
-                const int32_t t = target(a);
+                const int32_t t = draw(S, R, a);
                 if (t != d[a]) { nxt = t; break; }
                 S.smp->accept(t);
             }
-            if (nxt < 0) nxt = target(D);
+            if (nxt < 0) nxt = draw(S, R, D);
             S.smp->accept(nxt);
         }
         // emitted before the commit: when the reply ends inside this cycle, only the tokens before its last one are kept, as
@@ -1272,6 +1305,7 @@ private:
         const int acc = a;
         for (int k = 0; k < acc; ++k) if (!emit(S, d[k], L0 + (size_t) k * V)) { a = k; nxt = d[k]; break; }
         if (!S.done) emit(S, nxt, L0 + (size_t) a * V);
+        if (may_wrap) S.smp->rollback(a + 1);   // the a drafts and nxt are what the reply took
         if (col < 0) m.commit(a + 1); else m.commit_col(s, col, a + 1);
         ctl.seen(md0, md0 >= 0 && (a > 0 ? d[0] : nxt) == md0, ng, acc);
         for (int k = 0; k < a; ++k) ctl.tok(d[k]);
@@ -2606,6 +2640,13 @@ private:
 // ExpCache + dynamic LFU promotion, batched prefill (Gemm + grouped B=8 pk_vperm), and HIP-graphed decode. Lossless speculative
 // decoding (--mtp 0: off): drafts copied from the context and from earlier replies (NgramStack, G9_LOOKUP=0: none) or, without a
 // match, made by the MTP block (--mtp-file, or found next to the model), all checked by NemoChonk::verify_n.
+// The GDP states cannot go back, so a prompt that leaves the text the state holds restarts from a checkpoint (NemoChonk::state_regions,
+// in host RAM: the expert cache has the VRAM; G9_CKPT_HOST_MB in all, 0: none). As with the other engines:
+//   - at a prompt's end, before its last token, which is then read on its own for the logits (they are not in a checkpoint).
+//     Prompts of G9_NEMO_CKPT_MIN (256) tokens or more; shorter ones are read as without checkpoints
+//   - --sys-checkpoint: also where the system prompt and tools end; --edit-checkpoint: also 128 - 255 tokens before the prompt's end
+//   - --chat-resume MB: a conversation the state leaves goes to host RAM with its KV rows, an archive a card (a ConvArchive copies on
+//     one stream), and a later request that goes on with it gets both back
 class NemoEngine : public GenEngine {
 public:
     // fo: the memory options the fit check counted; mtp_d: the MTP block's drafts a cycle (0 without one)
@@ -2622,6 +2663,8 @@ public:
         o.mtp_path = fo.mtp_path;
         stop_.init(joint_on);
         m_ = std::make_unique<NemoChonk>(f_, mc_.nemo, o);
+        G9_CK(hipStreamGetDevice(m_->stream(0), &home_));
+        init_ckpt();
         warmup();
     }
     static bool lookup_on() { return SpecCtl::envi("G9_LOOKUP", 1) != 0; }
@@ -2678,25 +2721,28 @@ public:
             return out;
         }
         auto t0 = clk::now();
-        // Exact prefix reuse when the request extends the current state cleanly
-        size_t L = 0;
-        while (L < cur_.size() && L < T.size() && cur_[L] == T[L]) ++L;
-        L = std::min<size_t>(L, (size_t) (N - 1));
-        if (dirty_ || L < cur_.size() || m.n_past() != (int) cur_.size()) {
-            reset_state();
-            L = 0;
-        }
-        out.n_reused = (int) L;
+        struct OnCard {   // pinned memory is taken on the model's card; the HTTP thread gets its own back
+            int prev = 0;
+            explicit OnCard(int dev) { G9_CK(hipGetDevice(&prev)); G9_CK(hipSetDevice(dev)); }
+            ~OnCard() { (void) hipSetDevice(prev); }
+        } on_card(home_);
         try {
-            // Prefill new prompt tokens in chunks (batched)
-            for (int a = (int) L; a < N;) {
-                const int n = std::min(m.n_ubatch(), N - a);
-                const bool last = (a + n == N);
-                m.forward(&T[a], n, last);
-                cur_.insert(cur_.end(), T.begin() + a, T.begin() + a + n);
-                a += n;
-                if (a < N && gone()) throw ReadGone();
-            }
+            const int L = (int) reuse(T);   // at most N - 1: the last token is always read, for the logits
+            out.n_reused = L;
+            // T[a .. e) into the state in chunks (batched); logits only after the prompt's last token
+            const auto feed = [&](int a, int e) {
+                while (a < e) {
+                    const int n = std::min(m.n_ubatch(), e - a);
+                    m.forward(&T[a], n, a + n == N);
+                    cur_.insert(cur_.end(), T.begin() + a, T.begin() + a + n);
+                    a += n;
+                    if (a < N && gone()) throw ReadGone();
+                }
+            };
+            if (ck_ && N - 1 >= ck_min_ && L < N - 1) {
+                ck_->prefill(T, L, m.stream(), feed, [&] { m.prepare_checkpoint(); }, {}, sys_checkpoint ? r.sys_end : 0, edit_checkpoint);
+                feed(N - 1, N);
+            } else feed(L, N);
             if (lookup_) {   // the drafts only: what the slot's text and the earlier replies hold
                 ix_.sync(cur_);
                 stack_.begin_reply(cur_, alt.tok);
@@ -2888,17 +2934,118 @@ private:
         timed_ |= bit;
         return seen;
     }
-    // cur_ and the model back to empty. A reset that throws leaves dirty_ set, so nothing is reused until one succeeds
+    // cur_ and the model back to empty, and no checkpoint: the KV rows may be anything after an error, and are about to be written
+    // over otherwise. A reset that throws leaves dirty_ set, so nothing is reused until one succeeds
     void reset_state() {
         cur_.clear();
+        if (ck_) ck_->clear();
         dirty_ = true;
         m_->reset();
         dirty_ = false;
     }
+
+    // ---- checkpoints and chat resume
+    void init_ckpt() {
+        NemoChonk & m = *m_;
+        if (const char * e = getenv("G9_NEMO_CKPT_MIN")) ck_min_ = std::max(1, atoi(e));
+        size_t all = 0;
+        std::vector<size_t> bytes;
+        for (int k = 0; k < m.n_cards(); ++k) {
+            part_.push_back(m.state_regions(k));
+            size_t b = 0;
+            for (auto & x : part_.back()) b += x.bytes;
+            bytes.push_back(b); part_at_.push_back(all);
+            all += b;
+        }
+        if (ckpt_host_bytes() >= all) {
+            ck_ = std::make_unique<CheckpointStore>(m.state_regions(), 0, ckpt_host_bytes());
+            fprintf(stderr, "g9-server: NemoChonk: %.0f MB a checkpoint (host RAM)%s%s\n", all / 1048576.0,
+                    sys_checkpoint ? ", one where the system prompt ends" : "", edit_checkpoint ? ", one before the last message's end" : "");
+        } else fprintf(stderr, "g9-server: NemoChonk: no checkpoints: G9_CKPT_HOST_MB has no room for one (%.0f MB)%s\n", all / 1048576.0,
+                       sys_checkpoint || edit_checkpoint ? "; --sys-checkpoint and --edit-checkpoint need them" : "");
+        if (chat_resume_mb > 0) {
+            for (size_t b : bytes) arch_.push_back(std::make_unique<ConvArchive>((chat_resume_mb << 20) / bytes.size(), b));
+            fprintf(stderr, "g9-server: NemoChonk: chat resume: up to %zu MB of host RAM\n", chat_resume_mb);
+        }
+    }
+    // the state, and cur_, to the longest part of T that can be had, at most all but its last token: what they hold already, a
+    // checkpoint of it, or a kept conversation. Its length. The rows past it are about to be written over
+    size_t reuse(const std::vector<int32_t> & T) {
+        NemoChonk & m = *m_;
+        if (dirty_ || m.n_past() != (int) cur_.size()) reset_state();
+        size_t L = 0;
+        while (L < cur_.size() && L < T.size() && cur_[L] == T[L]) ++L;
+        L = std::min(L, T.size() - 1);
+        if (L < cur_.size()) archive(L);
+        if (!resume(T, L) && L < cur_.size()) {
+            const std::vector<int32_t> pre(T.begin(), T.begin() + L);
+            L = ck_ ? ck_->restore_longest(pre, m.stream()) : 0;
+            if (L > 0) { m.set_restored((int) L); cur_.assign(T.begin(), T.begin() + L); }
+            else reset_state();
+        }
+        if (ck_) ck_->drop_after(L);
+        return L;
+    }
+    // chat resume (as Glimmer's): the conversation the state holds, past `keep` tokens about to be written over. Its checkpoints
+    // there and the state itself, with the KV rows; each card's part in its own archive
+    void archive(size_t keep) {
+        if (arch_.empty()) return;
+        NemoChonk & m = *m_;
+        // two tokens or more: a sequence of one has no MTP rows to keep (seq_regions), and load() wants the same regions as put()
+        const size_t lim = cur_.size(), least = keep + (size_t) std::max(2, chat_resume_min);
+        if (lim < least) return;
+        std::vector<std::vector<ConvArchive::Point>> pts(arch_.size());
+        size_t n = 0;
+        if (ck_) ck_->each_prefix_of(cur_, least - 1, lim, [&](size_t k, const void * p, bool host) {
+            for (size_t c = 0; c < pts.size(); ++c) pts[c].push_back({k, (const uint8_t *) p + part_at_[c], host});
+            n = std::max(n, k);
+        });
+        m.prepare_checkpoint();
+        if (n < lim) { for (auto & p : pts) p.push_back({lim, nullptr, false}); n = lim; }
+        const auto ta = clk::now();
+        bool ok = true;
+        size_t used = 0;
+        for (size_t c = 0; c < arch_.size() && ok; ++c) ok = arch_[c]->put(cur_, m.seq_regions((int) c, (int) n), pts[c], m.stream((int) c), part_[c]);
+        for (auto & a : arch_) used += a->bytes_used();
+        fprintf(stderr, "g9-server: NemoChonk: chat resume: %s %zu tokens (%zu states) in %.1f ms; %zu kept, %.0f MB\n", ok ? "kept" : "could not keep", n,
+                pts[0].size(), std::chrono::duration<double, std::milli>(clk::now() - ta).count(), arch_[0]->entries(), used / 1048576.0);
+    }
+    // a kept conversation that covers more of T than the state's L tokens, or the longest checkpoint below them; L: what is held then
+    bool resume(const std::vector<int32_t> & T, size_t & L) {
+        if (arch_.empty()) return false;
+        NemoChonk & m = *m_;
+        const size_t have = L == cur_.size() ? L : ck_ ? ck_->longest(std::vector<int32_t>(T.begin(), T.begin() + L)) : 0;
+        std::vector<ConvArchive::Ref> ref(arch_.size());
+        size_t n = T.size() - 1;
+        for (size_t want = 0; n > 0 && n != want;) {   // the longest every card has
+            want = n;
+            for (size_t c = 0; c < arch_.size() && n > 0; ++c) n = arch_[c]->find(T, n, ref[c]);
+        }
+        if (n <= have) return false;
+        const auto ta = clk::now();
+        for (size_t c = 0; c < arch_.size(); ++c) arch_[c]->load(ref[c], m.seq_regions((int) c, (int) n), part_[c], m.stream((int) c));
+        m.set_restored((int) n);
+        cur_.assign(T.begin(), T.begin() + n);
+        if (ck_) {
+            ck_->clear();   // taken over the rows just replaced
+            m.prepare_checkpoint();
+            ck_->save(cur_, m.stream());
+        }
+        L = n;
+        fprintf(stderr, "g9-server: NemoChonk: chat resume: %zu tokens restored from host RAM in %.1f ms\n", n,
+                std::chrono::duration<double, std::milli>(clk::now() - ta).count());
+        return true;
+    }
     GGUFFile f_;
     ModelConfig mc_;
     std::unique_ptr<NemoChonk> m_;
+    int home_ = 0;               // its first card
     std::vector<int32_t> cur_;   // the tokens the state holds
+    std::unique_ptr<CheckpointStore> ck_;              // null: no room for one
+    std::vector<std::unique_ptr<ConvArchive>> arch_;   // --chat-resume: one a card, else empty
+    std::vector<std::vector<StateRegion>> part_;       // a checkpoint's regions, by card
+    std::vector<size_t> part_at_;                      // where each card's begin in its bytes
+    int ck_min_ = 256;           // G9_NEMO_CKPT_MIN
     bool dirty_ = false;
     bool lookup_ = false;        // copied drafts
     int mtp_d_ = 0;              // the MTP block's drafts a cycle at most
@@ -3388,6 +3535,21 @@ static int ink_card(const std::string & cards_arg) {
     return c[0];
 }
 
+// --chat-template TEXT|FILE|chatml, --chat-template-file FILE, --chat-template-kwargs JSON, else G9_CHAT_TEMPLATE_FILE, G9_CHAT_TEMPLATE,
+// G9_CHAT_TEMPLATE_KWARGS (a file wins over a text of the same kind, a flag over every variable). Called before the first Text is
+// made; throws when a file cannot be read or the kwargs are not what they should be, so that nothing is loaded first.
+struct TemplateFlags {
+    std::optional<std::string> text, file, kwargs;
+    void apply() const {
+        const auto env = [](const char * k) { const char * v = getenv(k); return std::string(v ? v : ""); };
+        if (file) set_chat_template_override(*file, true);
+        else if (text) set_chat_template_override(*text);
+        else if (const std::string f = env("G9_CHAT_TEMPLATE_FILE"); !f.empty()) set_chat_template_override(f, true);
+        else if (const std::string t = env("G9_CHAT_TEMPLATE"); !t.empty()) set_chat_template_override(t);
+        set_default_template_kwargs(kwargs ? *kwargs : env("G9_CHAT_TEMPLATE_KWARGS"));
+    }
+};
+
 int clef_main(int argc, char ** argv);
 int main(int argc, char ** argv) {
     if (argc>1 && std::string(argv[1])=="--clef") return clef_main(argc,argv);
@@ -3408,6 +3570,7 @@ int main(int argc, char ** argv) {
                         "                 [--embed EMB.gguf] [--rerank RERANK.gguf] [--embed-ctx N]\n"
                         "                 [--temp T] [--top-p P] [--top-k K] [--min-p P] [--presence-penalty P]\n"
                         "                 [--frequency-penalty P] [--repeat-penalty P] [--repeat-last-n N]   (request defaults)\n"
+                        "                 [--chat-template TEXT|FILE|chatml | --chat-template-file F] [--chat-template-kwargs JSON]\n"
                         "       g9-server --embed EMB.gguf [--rerank RERANK.gguf] [--host H] [--port P] ...   (embeddings / reranking only)\n");
         return 1;
     }
@@ -3420,6 +3583,7 @@ int main(int argc, char ** argv) {
     float gap_arg = -1;
     bool think_default = true, kv_q8 = false, ctx_given = false, bmax_given = false;
     SamplerParams sp_def;   // --temp ... --repeat-last-n: what a request gets for the fields it leaves out
+    TemplateFlags tmpl;
     g9rag::Rag rag;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -3451,6 +3615,9 @@ int main(int argc, char ** argv) {
         else if (a == "--sys-checkpoint") sys_checkpoint = true;
         else if (a == "--chat-resume") chat_resume_mb = (size_t) std::max(0, std::stoi(next()));
         else if (a == "--no-warmup") setenv("G9_WARMUP", "0", 1);   // no load-time warm-up (Engine / InkEngine warmup)
+        else if (a == "--chat-template") tmpl.text = next();
+        else if (a == "--chat-template-file") tmpl.file = next();
+        else if (a == "--chat-template-kwargs") tmpl.kwargs = next();
         else if (a == "--alias") alias = next();
         else if (a == "--no-think") think_default = false;
         else if (a == "--temp") sp_def.temp = std::stof(next());
@@ -3477,6 +3644,7 @@ int main(int argc, char ** argv) {
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
     if (alias.empty()) { alias = argv[1]; alias = alias.substr(alias.find_last_of('/') + 1); }
+    try { tmpl.apply(); } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     // embedding / reranker models first: the chat model's fit check then sees the VRAM they hold
     try { rag.load(); } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     bool small_schema_room = false, tool_checkpoint = false;
@@ -3906,6 +4074,27 @@ int main(int argc, char ** argv) {
         for (const char * k : {"reasoning_budget_tokens", "thinking_token_budget", "thinking_budget", "thinking_budget_tokens"})
             if (body.contains(k) && body[k].is_number_integer() && body[k].get<int64_t>() > 0) { g.think_max = (int) std::min<int64_t>(body[k].get<int64_t>(), 1 << 30); break; }
     };
+    // Thinking on or off, and the reasoning_effort (null: none). The request's word first, then --chat-template-kwargs', then
+    // --no-think. A default never argues with the request: a default effort is left out where the request (or a default)
+    // turns the thinking off, and one that means "off" where the request turns it on. think_set: the request said on or off
+    auto thinking_from = [&](const json & body, bool & think, bool & think_set) {
+        const json kw = body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object() ? body["chat_template_kwargs"] : json::object();
+        const auto def = default_template_kwargs();
+        think = think_default; think_set = false;
+        if (const auto it = def.find("enable_thinking"); it != def.end()) think = json::parse(it->second).get<bool>();
+        if (kw.contains("enable_thinking")) { think = kw["enable_thinking"].get<bool>(); think_set = true; }
+        if (body.contains("enable_thinking")) { think = body["enable_thinking"].get<bool>(); think_set = true; }
+        json re;
+        if (body.contains("reasoning_effort")) re = body["reasoning_effort"];
+        if (kw.contains("reasoning_effort")) re = kw["reasoning_effort"];
+        if (const auto it = def.find("reasoning_effort"); re.is_null() && think && it != def.end()) {
+            re = json::parse(it->second);
+            std::string w = re.is_string() ? re.get<std::string>() : "";
+            for (auto & c : w) c = (char) tolower((unsigned char) c);
+            if (think_set && (w == "none" || w == "off" || (re.is_number() && re.get<double>() == 0))) re = nullptr;
+        }
+        return re;
+    };
     auto prepare = [&](json body, const Gone & gone = nullptr) {
         Prep p;
         GenReq & g = p.g;
@@ -3941,12 +4130,8 @@ int main(int argc, char ** argv) {
             ro.current_date = glim_date;
             ro.deferred = gl::DeferMode::Omit;   // defer_loading tools: not in the system prompt (Claude Code's cache stays)
             if (!schema.is_null()) ro.response_format = json{{"type", "json_schema"}, {"json_schema", {{"schema", schema}}}};
-            bool think = think_default, think_set = false;
-            if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("enable_thinking")) { think = body["chat_template_kwargs"]["enable_thinking"].get<bool>(); think_set = true; }
-            if (body.contains("enable_thinking")) { think = body["enable_thinking"].get<bool>(); think_set = true; }
-            json re;
-            if (body.contains("reasoning_effort")) re = body["reasoning_effort"];
-            if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("reasoning_effort")) re = body["chat_template_kwargs"]["reasoning_effort"];
+            bool think, think_set;
+            json re = thinking_from(body, think, think_set);
             if (re.is_number()) {   // the Inkling 0 .. 0.99 scale: 0 off, above 0 medium
                 const double v = re.get<double>();
                 if (!(v >= 0 && v < 1)) throw std::invalid_argument("reasoning_effort as a number must be from 0 to 0.99");
@@ -4097,13 +4282,15 @@ int main(int argc, char ** argv) {
         in.add_generation_prompt = true;
         in.use_jinja = true;
         in.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
-        bool think = think_default, think_set = false;   // think_set: the request said (not the server default)
-        if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("enable_thinking")) { think = body["chat_template_kwargs"]["enable_thinking"].get<bool>(); think_set = true; }
-        if (body.contains("enable_thinking")) { think = body["enable_thinking"].get<bool>(); think_set = true; }
+        bool think, think_set;   // think_set: the request said (not the server default)
+        json re = thinking_from(body, think, think_set);
         in.enable_thinking = think;
-        json re;
-        if (body.contains("reasoning_effort")) re = body["reasoning_effort"];
-        if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("reasoning_effort")) re = body["chat_template_kwargs"]["reasoning_effort"];
+        {   // the template's other variables: the request's chat_template_kwargs over the defaults
+            std::map<std::string, std::string> kw;
+            if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object())
+                for (const auto & [k, v] : body["chat_template_kwargs"].items()) kw[k] = v.dump();
+            in.chat_template_kwargs = merge_template_kwargs(kw);
+        }
         if (ink_chat) {   // the Inkling template reads reasoning_effort (none .. max or 0 .. 0.99), not enable_thinking
             if (re.is_null() && !think) re = 0;
             if (!re.is_null()) in.chat_template_kwargs["reasoning_effort"] = re.dump();
@@ -4325,9 +4512,9 @@ int main(int argc, char ** argv) {
                " of them. However, your messages resulted in " +
                std::to_string(p.toks.size()) + " tokens. Please reduce the length of the messages.";
     };
-    auto oai_too_long = [&](httplib::Response & res, const Prep & p) {
+    auto oai_too_long = [&](httplib::Response & res, const Prep & p, const char * param = "messages") {
         res.status = 400;
-        res.set_content(json{{"error", {{"message", too_long_msg(p)}, {"type", "invalid_request_error"}, {"param", "messages"},
+        res.set_content(json{{"error", {{"message", too_long_msg(p)}, {"type", "invalid_request_error"}, {"param", param},
                                         {"code", "context_length_exceeded"}, {"n_prompt_tokens", (int) p.toks.size()}, {"n_ctx", n_ctx}}}}.dump(),
                         "application/json");
     };
@@ -4444,6 +4631,60 @@ int main(int argc, char ** argv) {
             ka.stop();
             sink.done();
             return true;
+        });
+    });
+
+    // ======================================================== OpenAI: POST /v1/responses, /v1/responses/input_tokens
+    // stateless (g9api::responses_to_oai): the conversation comes whole in `input`, and nothing is stored
+    svr.Post("/v1/responses/input_tokens", [&](const httplib::Request & rq, httplib::Response & res) {
+        json body;
+        if (auto e = parse_body(rq, body); !e.empty()) { oai_err(res, 400, e); return; }
+        const auto gone = std::make_shared<std::atomic<bool>>(false);
+        try {
+            const auto watch = watch_client(rq, gone);
+            const int n = (int) prepare(g9api::responses_to_oai(body), gone).toks.size();
+            res.set_content(json{{"object", "response.input_tokens"}, {"input_tokens", n}}.dump(), "application/json");
+        } catch (const ReadGone &) { client_left(res); }
+        catch (const std::exception & e) { oai_err(res, 400, e.what()); }
+    });
+    svr.Post("/v1/responses", [&](const httplib::Request & rq, httplib::Response & res) {
+        json body, names;   // names: the tools that are not plain functions
+        if (auto e = parse_body(rq, body); !e.empty()) { oai_err(res, 400, e); return; }
+        Prep p;
+        const auto gone = std::make_shared<std::atomic<bool>>(false);
+        try { const auto watch = watch_client(rq, gone); p = prepare(g9api::responses_to_oai(body, &names), gone); }
+        catch (const ReadGone &) { client_left(res); return; }
+        catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
+        if (too_long(p)) { oai_too_long(res, p, "input"); return; }
+        const json base = g9api::resp_object(body, rand_id("resp_"), body.contains("model") && body["model"].is_string() ? body["model"].get<std::string>() : alias);
+        auto usage = [](const GenOut & o) { return g9api::resp_usage(o.n_prompt, o.n_reused, o.n_gen); };
+        p.g.gone = gone;
+        if (!p.stream) {
+            Reply r;
+            try { r = run_whole(eng, p, &rq); } catch (const std::exception & e) { oai_err(res, 500, e.what(), "server_error"); return; }
+            const json j = g9api::resp_whole(base, names, rand_id, oai_message(r.msg), r.o.finish, usage(r.o));
+            res.set_content(j.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
+            return;
+        }
+        res.set_header("Cache-Control", "no-cache");
+        res.set_chunked_content_provider("text/event-stream", [&eng, p, base, names, usage](size_t, httplib::DataSink & sink) {
+            const int ping = getenv("G9_SSE_PING") ? atoi(getenv("G9_SSE_PING")) : 15;
+            KeepAlive ka([&sink](const char * b, size_t n) { return sink.write(b, n); }, std::chrono::seconds(ping), resp_keepalive(), p.g.gone,
+                         [&sink] { return sink.is_writable(); });
+            g9api::RespItems items;
+            items.send = [&ka](const char * ev, const json & j) { return ka.write(sse_event(ev, j.dump(-1, ' ', false, json::error_handler_t::replace))); };
+            items.new_id = rand_id;
+            items.names = names;
+            items.start(base);
+            StreamGuard guard;
+            bool ok = true;
+            try {
+                const GenOut o = run_streamed(eng, p, guard, [&](const common_chat_msg_diff & d) { return items.feed(d); });
+                items.end(base, o.finish, guard.unfinished_call(), usage(o));
+            } catch (const std::exception & e) { items.fail(base, e.what()); ok = false; }
+            ka.stop();
+            sink.done();
+            return ok;
         });
     });
 
