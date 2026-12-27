@@ -8,6 +8,13 @@ What upstream has added since our last sync, what of it is already here, and wha
 
 How it was done: every diff of the 57 was read; "already here" was decided by the code in the tree, not by commit titles; conflicts come from simulating each cherry-pick (`git merge-tree --merge-base=C^ HEAD C`). **No C++ or HIP was built and nothing ran on a GPU for this audit.** Speeds quoted are upstream's, on an MI50. Statements about gfx900 cost are read from the code and marked as estimates.
 
+## Status in v0.17
+
+- **Ported:** Clef-2 P0 (`b00c2ab` `20c6ff3` `2453a3c` `4144f5c`), `G9_R13_GDN` (from `e62ad1c`, off by default, not yet measured on an MI25) and `G9_MTP_VERIFY_CHECK` (from `bc4ac77`; mode 2 skips its commit probe on the row and tensor splits). `G9_LOGIT_HASH=1` now also covers Muse Glimmer's `--check-n`.
+- **Correction:** this audit said that Clef-2 runs on one 16 GB card. It does not as it is: the Q4_K_M puts 20.89 GB of weights on the GPU. Its server refuses the split variables, so a second card does not help. Its Qwen4 trunk can in principle keep part of the experts in host RAM (`G9_EXP_CACHE=1`), but nobody has tested that with Clef-2.
+
+The rest of this page is the audit as written for v0.14, with those items marked.
+
 ## Summary
 
 | | What | Commits | Conflict |
@@ -15,7 +22,7 @@ How it was done: every diff of the 57 was read; "already here" was decided by th
 | **P0** | Router: check key and framing before reading a body, 100 MiB limit | `1a06211` + `7a946c1` | none |
 | **P0** | Harness: the approval prompt shows the whole command | `aa18ddc` | none |
 | **P0** | `G9_LOGIT_HASH=1` | `bd27c1a` + `8de0a08` | none |
-| **P0** | Clef-2: 128 fields / 256 options, `--host`, rejection log | `b00c2ab` `20c6ff3` `2453a3c` `4144f5c` | docs only |
+| **P0**, ported in v0.17 | Clef-2: 128 fields / 256 options, `--host`, rejection log | `b00c2ab` `20c6ff3` `2453a3c` `4144f5c` | docs only |
 | **P0** | CMake: choose the HIP target before `project()` | `d06486c` | by hand, 5 lines |
 | **P1** | Reachable on two MI25s: R13_GDN, R13_ATTN, Inkling expert grouping | `e62ad1c`; `fbcb06a` `bc3662d` `2e53166` | low to medium |
 | **P1** | Needs a one-card Qwen4, which 16 GB cannot hold: R12, R17, R19, R20, R22, R23 | see below | high |
@@ -41,11 +48,11 @@ Our approval prompt for `run_command` shows only the first 300 characters of the
 
 `tools/g9-gen.cpp`, 6 lines. Clean as a pair (`8de0a08` alone conflicts because it edits `bd27c1a`). `e256e92` and `249c3b1` are the same two changes again on another branch: do not take both.
 
-`--check-n` compares a build with itself. The hash compares two builds or two settings, which is what a gate on a new kernel needs. `tune/autotune.py` uses it as soon as the binary holds the name. It covers Qwen's `--check-n` only; our Glimmer `--check-n` has its own code and would need the same lines.
+`--check-n` compares a build with itself. The hash compares two builds or two settings, which is what a gate on a new kernel needs. `tune/autotune.py` uses it as soon as the binary holds the name. It covers Qwen's `--check-n` only; our Glimmer `--check-n` has its own code and would need the same lines (added in v0.17).
 
 ### Clef-2: `b00c2ab`, `20c6ff3`, `2453a3c`, `4144f5c`
 
-`tools/{clef-api.h,clef-options.h,clef-server.cpp,g9-clef-test.cpp}`, `tests/clef_records.py`. The code applies cleanly; only `CHANGELOG.md` and `models/clef-2/README.md` conflict. Our Clef files are unchanged since v2.2.1, and Clef-2 runs on one 16 GB card.
+`tools/{clef-api.h,clef-options.h,clef-server.cpp,g9-clef-test.cpp}`, `tests/clef_records.py`. The code applies cleanly; only `CHANGELOG.md` and `models/clef-2/README.md` conflict. **Ported in v0.17.** Our Clef files were unchanged since v2.2.1. Clef-2 runs on one card, but not a 16 GB one as it is (20.89 GB of weights, see [the correction](#status-in-v017)).
 
 Take all four: `2453a3c` alone writes the reason of a rejection to the log, and `4144f5c` makes that line generic so that no request content gets there. The server has no API key: keep the loopback default and say so where `--host` is documented.
 
@@ -61,12 +68,12 @@ Our file picks the target after `project(... HIP)` and falls back to `gfx906` wh
 
 | Item | Commits | Files | Why it might help, and the risk |
 | :--- | :--- | :--- | :--- |
-| `G9_R13_GDN` | `e62ad1c` | `qwen35.hip` | The verify scan as one chunk: no loop over chunks, no state write, 32-bit indices. No `v_dot4`. Its guard has no split condition, and our `layer_gdn_n` runs the same scan on each rank at 2 or more columns. Conflicts in `qwen35.hip` are small. **Try this one first.** |
+| `G9_R13_GDN` | `e62ad1c` | `qwen35.hip` | The verify scan as one chunk: no loop over chunks, no state write, 32-bit indices. No `v_dot4`. Its guard has no split condition, and our `layer_gdn_n` runs the same scan on each rank at 2 or more columns. Conflicts in `qwen35.hip` are small. **Try this one first.** **Ported in v0.17**, default 0. |
 | `G9_R13_ATTN` | `e62ad1c` | `qwen4_batch.inc` | Unrolled Q staging in the dense batch attention. Holds for a rank's 8:1 heads as well. Only while attention is dense (short contexts). Our `k_attn_split_b` has an extra argument for decode graphs. |
 | `G9_INK_GROUP_MASK` | `fbcb06a` `bc3662d` `2e53166` (test tool: `968603e`, clean) | `mv.hip`, `mv.h`, `inkling.hip`, `ink_group_options.h` | Reads an expert once for 2 to 8 Inkling writers that picked it. Uses the `fast_sb` readers, not raw `v_dot4`, but it was tuned for gfx906 registers (`2e53166` adds a barrier to limit SGPR pressure). Up to four copies of the reader in one kernel: check its size against Vega 10's 32 KiB instruction cache and for spills. Our `mv.hip` is split into units, so it needs placing by hand. |
 | `G9_R19_CAP` | `eca0b98` | `mv_r19_cap.inc`, `r19.h` and call sites | Asks for more LDS so that fewer groups run at once. The table is by matrix shape as measured on an MI50; a rank's halved shapes miss most of it. The idea is sound for Vega 10 (same 64 KiB LDS a CU, half the memory bandwidth), the numbers are not: it needs its own sweep. Never on a kernel whose blocks wait for each other, which includes every row-split exchange. |
 
-Useful with any of these: the `G9_MTP_VERIFY_CHECK` part of `bc4ac77` (`tools/g9-gen.cpp`), a hash of the real MTP verify logits, with a mode that cancels a verify and retries.
+Useful with any of these: the `G9_MTP_VERIFY_CHECK` part of `bc4ac77` (`tools/g9-gen.cpp`), a hash of the real MTP verify logits, with a mode that cancels a verify and retries. **Ported in v0.17.**
 
 Also test-only: `1a483bc` + `cc30445` (`tests/glimmer_server.py`), an OpenAI-API contract test of Muse Glimmer. A new file, so no conflict, but it was written for one slot and CPU vision and must be run against ours.
 

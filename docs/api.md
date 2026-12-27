@@ -1,6 +1,6 @@
 # Server API
 
-`g9-server` speaks three APIs on one port: OpenAI chat completions, Ollama, and Anthropic Messages. All three go
+`g9-server` speaks these APIs on one port: OpenAI (chat completions and Responses), Ollama, and Anthropic Messages. All go
 down the same path inside the server: the model's chat template, tool calls constrained by the tool-call grammar,
 thinking, images, and prefix reuse. A request gives the same reply whichever API it comes in through (the gate checks
 this at temperature 0).
@@ -26,6 +26,8 @@ The server runs one model. The `model` field of a request is not checked: any na
 | `GET /metrics` | Prometheus | llama.cpp metric names where one exists |
 | `GET /v1/models` | OpenAI, Anthropic | the one model, with the fields both SDKs read |
 | `POST /v1/chat/completions` | OpenAI | streamed (SSE) or not |
+| `POST /v1/responses` | OpenAI | streamed (SSE events) or not; nothing is stored. See [Responses](#openai-responses-v1responses) |
+| `POST /v1/responses/input_tokens` | OpenAI | the prompt's token count for the same body, without generating |
 | `POST /tokenize` | llama-server | `{"content": "...", "add_special": false, "with_pieces": false}` -> `{"tokens": [...]}` (`with_pieces`: `[{"id", "piece"}]`) |
 | `POST /detokenize` | llama-server | `{"tokens": [...]}` -> `{"content": "..."}` |
 | `POST /api/chat` | Ollama | streamed (NDJSON, the default) or `"stream": false` |
@@ -44,7 +46,7 @@ The server runs one model. The `model` field of a request is not checked: any na
 | `messages` (system, user, assistant, tool), `stream`, `stream_options` | Yes |
 | `tools`, `tool_choice` (`auto`, `none`, `required`, or `{"type": "function", "function": {"name": ...}}`), `parallel_tool_calls` | If you omit `parallel_tool_calls`, Ruby follows the chat template. Pass `false` for at most one call. A named function: only that tool is offered and a call is required. `required` is enforced: after any thinking the reply is a tool call at once (Qwen: the template's tool-call grammar from the first answer token; Inkling: a text block, or a second thinking block, becomes a tool block, and that block follows the tools' schemas, one call a reply). |
 | `temperature`, `top_p`, `top_k`, `min_p`, `seed` | Yes (defaults 0.6 / 0.95 / 20 / 0; the server's `--temp`, `--top-p`, `--top-k`, `--min-p` change them) |
-| `presence_penalty`, `frequency_penalty` (-2 .. 2), `repeat_penalty` / `repetition_penalty` (> 0), `repeat_last_n` | Yes, on the reply's own tokens (llama.cpp's penalties; `repeat_last_n` default 64, `-1` the whole reply). Off by default; `--presence-penalty`, `--frequency-penalty`, `--repeat-penalty`, `--repeat-last-n` set server defaults. A request with a penalty decodes without MTP. |
+| `presence_penalty`, `frequency_penalty` (-2 .. 2), `repeat_penalty` / `repetition_penalty` (> 0), `repeat_last_n` | Yes, on the reply's own tokens (llama.cpp's penalties; `repeat_last_n` default 64, `-1` the whole reply). Off by default; `--presence-penalty`, `--frequency-penalty`, `--repeat-penalty`, `--repeat-last-n` set server defaults. On Qwen models a request with a penalty keeps its MTP drafts (`G9_PEN_MTP=0`: it decodes without MTP, as before v0.17). |
 | `max_tokens`, `max_completion_tokens`, `stop` (string or list) | Yes. Without one, a reply stops at 8192 tokens (thinking included): agents that write whole files should send a larger `max_tokens`. A reply cut inside a tool call ends with `finish_reason: "length"` and no call (`G9_CUT_CALL`). On Inkling a stop string ends the reply only in its answer, not in thinking or a tool call; on Qwen models it is matched in the reasoning too, as llama-server does. |
 | `response_format`: `text`, `json_object`, `json_schema` | Yes, enforced by the grammar. See [Structured output](#structured-output). |
 | Thinking: `chat_template_kwargs.enable_thinking`, `enable_thinking`, `reasoning_effort` | Yes. Reasoning comes back in `reasoning_content`. `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) maps to the nearest level the model's template takes (Qwen4: `low` / `high` / `xhigh`, Qwen3.8: `low` / `medium` / `xhigh`); `none` turns thinking off, any other level turns it on, and `enable_thinking` saying the opposite is a 400. Inkling takes its own levels as before. |
@@ -91,6 +93,29 @@ use. `json_object` allows any JSON object. Ollama's `format` (`"json"` or a sche
 - It costs one copy of the logits row to the host for each token, only on requests that ask for it.
 - Ollama's and Anthropic's endpoints do not return log-probabilities.
 
+## OpenAI Responses: `/v1/responses`
+
+For Codex CLI and the OpenAI SDKs' `responses.create`. The request becomes a chat request, so templates, tool grammar, thinking and prefix reuse are those of `/v1/chat/completions`.
+
+**Nothing is stored.** Send the whole conversation in `input` each time. `previous_response_id`, `conversation`, `prompt`, `background: true` and `item_reference` items get 400, and the reply always says `"store": false`.
+
+| Field | Supported |
+|---|---|
+| `input` (a string or a list of items), `instructions` | Yes. Items: messages (`user`, `assistant`, `system`, `developer`), `reasoning`, `function_call`, `custom_tool_call` and their outputs. Items left by OpenAI's hosted tools (`web_search_call` and so on) are skipped. |
+| Images (`input_image` parts of a user message) | With `--mmproj`, as base64 `data:` URLs. An image in a tool's output is replaced by a short note. |
+| `tools` | `function`, `custom` (freeform: offered as a function with one string `input`; its grammar is told to the model, not enforced) and `namespace`. Hosted tools (`web_search`, `file_search`, ...) are left out, and the log says so. |
+| `tool_choice`, `parallel_tool_calls` | `auto`, `none`, `required`, or one named function or custom tool |
+| `max_output_tokens` | Yes, a positive integer. Without it there is **no 8192-token default** as on `/v1/chat/completions`: the context is the limit. |
+| `temperature`, `top_p` | Yes; the server's defaults when left out |
+| `reasoning.effort` | As `reasoning_effort` above (`none`: thinking off) |
+| `text.format`: `text`, `json_object`, `json_schema` | As `response_format`. See [Structured output](#structured-output). |
+| `stream` | SSE: `response.created`, `response.in_progress`, `response.output_item.added` / `.done`, the text, reasoning and tool-call deltas, then `response.completed`, `response.incomplete` or `response.failed` |
+
+- A reply cut by the token limit has `status: "incomplete"` with `incomplete_details.reason: "max_output_tokens"`. A tool call cut in its arguments never gets its `done` events, so a client does not run half a call.
+- `usage.input_tokens` is the whole prompt; `input_tokens_details.cached_tokens` is the part reused from an earlier request.
+- While a long prompt is read, the stream carries a real event, `event: keepalive` with `{"type":"keepalive"}`, after every `G9_SSE_PING` seconds of silence (15). Codex counts events, not comment lines, and gives up on a stream that has none for five minutes. It has no `sequence_number`; clients ignore it.
+- `POST /v1/responses/input_tokens` takes the same body and returns the count in `input_tokens`.
+
 ## Ollama: `/api/chat`, `/api/generate`
 
 | Field | Maps to |
@@ -123,6 +148,7 @@ Not supported (501 with `{"error": ...}`): `/api/pull`, `/api/push`, `/api/creat
 | `tools` (client tools with `input_schema`) | Yes. Server tools (web search and so on) are left out, and the log names each type once. A tool with `defer_loading: true` (Claude Code's ToolSearch) is not in the prompt's tool list: its definition is written once, where a `tool_reference` first loads it, so the start of the prompt, and the state the server keeps for it, stay the same when a tool is loaded. The parser and the grammar know every tool. With Anthropic's own `tool_search_tool_*` in the list (not run here), all tools are listed. |
 | `tool_choice`: `auto`, `any`, `none`, `{"type": "tool", "name"}`, `disable_parallel_tool_use` | Yes |
 | `max_tokens` (required), `stop_sequences`, `temperature`, `top_p`, `top_k` | Yes |
+| `seed` | A Ruby extension, not an Anthropic field: a top-level integer, the same sampler seed as the other APIs take. `null` counts as not sent; anything that is not a number gets 400. |
 | `thinking`: `enabled` / `adaptive` / `disabled` | Thinking on or off. With [the Qwen thinking reserve](clients.md#thinking-budgets) active, `thinking.type=enabled` accepts a positive integer `thinking.budget_tokens` to start closing the thinking block earlier. Closing text also uses tokens. Without the field, the server's default is used (thinking on unless `--no-think`). |
 | `output_config.effort` (or a top-level `reasoning_effort`) | Passed on as `reasoning_effort` (`off` / `none`: thinking off). `thinking: {"type": "disabled"}` always keeps thinking off (since 2.1.2). |
 | `stream` | SSE: `message_start`, `content_block_start` / `_delta` / `_stop` (`thinking_delta`, `text_delta`, `input_json_delta`), `message_delta`, `message_stop`, and `ping` while waiting |
@@ -135,10 +161,25 @@ Not supported (501 with `{"error": ...}`): `/api/pull`, `/api/push`, `/api/creat
 - Errors: `{"type": "error", "error": {"type": "invalid_request_error", "message"}}` (also `authentication_error`,
   `not_found_error`, `api_error`). A streamed reply that fails ends with an `error` event.
 
-## Limits shared by all three
+## Chat templates
+
+By default prompts are written with the chat template in the GGUF. Three `g9-server` flags change that for the whole server:
+
+| Flag | What it takes |
+|---|---|
+| `--chat-template T` | Jinja text, the path of a template file, or `chatml` |
+| `--chat-template-file F` | Always a path |
+| `--chat-template-kwargs JSON` | Default `chat_template_kwargs`, a JSON object such as `'{"preserve_thinking":true}'`. A request's own values win. |
+
+- A flag wins over its variable (`G9_CHAT_TEMPLATE`, `G9_CHAT_TEMPLATE_FILE`, `G9_CHAT_TEMPLATE_KWARGS`; in Docker also `CHAT_TEMPLATE`, `CHAT_TEMPLATE_FILE`, `CHAT_TEMPLATE_KWARGS`). See [env.md](env.md#chat-templates).
+- A missing or empty file, an unknown name, a template that does not parse, or kwargs that are not a JSON object stop the start with the reason.
+- Muse Glimmer 1.5 has its own prompt renderer and never uses an override. NemoChonk uses one only if it writes the same tags as its built-in template. The log says when an override is not used.
+- Replies are parsed by the template's format, so one with other thinking or tool-call tags than the model writes can leave those unread.
+
+## Limits shared by all APIs
 
 - One model per server. A multi-model setup runs one server per model behind a router.
 - A tool call the model writes so that it cannot be read to its end is never handed out as a call. Not streamed, it
-  comes back as text. Streamed, the reply ends with an error (OpenAI: an `error` chunk; Ollama: an `{"error"}` line;
+  comes back as text. Streamed, the reply ends with an error (OpenAI: an `error` chunk, or `response.failed` on `/v1/responses`; Ollama: an `{"error"}` line;
   Anthropic: an `error` event).
 - Images need `--mmproj` and arrive as base64. Remote URLs are not fetched.
