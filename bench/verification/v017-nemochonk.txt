@@ -1,0 +1,251 @@
+﻿# NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL — v0.17 Dual-MI25 KLD & Spec Verification
+# Host: toaster (2x MI25 16 GiB, gfx900, ROCm 6.3.4, 250 W cap)
+# llama.cpp ref: 419ffe1 (-ngl 99 -ot '\.ffn_.*_exps\.=CPU' -fa 1 -c 512 --chunks 4 -b 512 -ub 1)
+
+=== llama-perplexity reference summary ===
+0.08.107.737 I perplexity: saving all logits to /home/bryan/src/g9r/kld/nemochonk-ud-q4kxl.kldbase
+0.08.107.741 I perplexity: tokenizing the input ..
+0.08.424.993 I perplexity: tokenization took 317.243 ms
+0.08.425.142 I perplexity: calculating perplexity over 4 chunks, n_ctx=512, batch_size=512, n_seq=1
+1.03.435.632 I perplexity: 54.90 seconds per pass - ETA 3.65 minutes
+3.49.732.419 I Final estimate: PPL = 5.0867 +/- 0.38632
+mi25-thermal: 0000:19:00.0: peak edge 39 C, junction 43 C, HBM 40 C, 83 W (mean 25 W over 231 s), cap 250 W
+mi25-thermal: 0000:67:00.0: peak edge 41 C, junction 45 C, HBM 42 C, 59 W (mean 26 W over 231 s), cap 250 W
+
+=== g9-kld f16 dec ===
+fit: tensor split: card 0 (rank 0): weights 2.5 GB, KV 10.0 KiB a token, 17.1 GB free (most that fits: --ctx 1048576)
+fit: tensor split: card 1 (rank 1): weights 2.5 GB, KV 10.0 KiB a token, 17.1 GB free (most that fits: --ctx 1048576)
+fit: weights 2.5 GB + buffers 0.7 GB + KV 10 KiB a token x 512 tokens: 3.2 of 17.1 GB free (most that fits: --ctx 1358848)
+fit: experts at --ctx 512: about 297 of 512 a layer in HBM2 (58.0%), 12.94 GiB HBM2 + 9.41 GiB pinned host memory (GTT) a card
+nemochonk: 2 cards (dev 0, dev 1), ctx 512, trunk tensor-split, expert ff 4096 (2048/card)
+g9: CommN: 2 ranks, butterfly all-reduce, 0 of 2 mailboxes in the reader's VRAM, the rest in host memory (3.0 MiB each)
+nemochonk: no peer access between the two cards both ways: the fused exchange through host memory (G9_NEMO_COMM=1: CommN)
+weights: 421 matrices + 538 arrays, 2.47 GB on the device, 1.8 s
+nemochonk: MXFP4 ExpCache 293/512 experts/layer in HBM2 (57.2%), 12.77 GiB HBM2 + 9.59 GiB GTT/card, repacked in 8.6 s (promote=16, max_swaps=16, mv9=1, graph=1)
+nemochonk: KV cache f16, 8 layers x 512 tokens, 512 B a row: 4.0 MiB a card; indexer keys 1.0 MiB
+nemochonk: 2 cards, f16 KV cache, prefill chunk 128
+kld: /mnt/nvme/models/nemochonk/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf vs /home/bryan/src/g9r/kld/nemochonk-ud-q4kxl.kldbase
+  n_ctx 512, 4 chunks (running 4), vocab 262144, add_bos 1, scored 255 per chunk (from position 256)
+  chunk 0: mean KLD 0.000945, same top 99.22%  (35.8 tok/s so far)
+  chunk 1: mean KLD 0.001345, same top 98.43%  (39.8 tok/s so far)
+  chunk 2: mean KLD 0.002439, same top 98.04%  (41.3 tok/s so far)
+  chunk 3: mean KLD 0.000845, same top 97.25%  (42.5 tok/s so far)
+RESULT positions 1020
+  Mean KLD: 0.001394 +- 0.000107
+  Median KLD: 0.000511
+  99.0% KLD: 0.014456
+  Maximum KLD: 0.061480
+  Same top p: 98.235 %
+  PPL(ours) 5.0888  PPL(base) 5.0791  RMS dp 1.1585 %
+KLD GATE PASS (mean <= 0.01, same top >= 95%)
+mi25-thermal: 0000:19:00.0: peak edge 56 C, junction 63 C, HBM 62 C, 140 W (mean 91 W over 66 s), cap 250 W
+mi25-thermal: 0000:67:00.0: peak edge 58 C, junction 64 C, HBM 64 C, 143 W (mean 93 W over 66 s), cap 250 W
+
+=== g9-kld f16 pf ===
+fit: tensor split: card 0 (rank 0): weights 2.5 GB, KV 10.0 KiB a token, 17.1 GB free (most that fits: --ctx 1048576)
+fit: tensor split: card 1 (rank 1): weights 2.5 GB, KV 10.0 KiB a token, 17.1 GB free (most that fits: --ctx 1048576)
+fit: weights 2.5 GB + buffers 0.7 GB + KV 10 KiB a token x 512 tokens: 3.2 of 17.1 GB free (most that fits: --ctx 1358848)
+fit: experts at --ctx 512: about 297 of 512 a layer in HBM2 (58.0%), 12.94 GiB HBM2 + 9.41 GiB pinned host memory (GTT) a card
+nemochonk: 2 cards (dev 0, dev 1), ctx 512, trunk tensor-split, expert ff 4096 (2048/card)
+g9: CommN: 2 ranks, butterfly all-reduce, 0 of 2 mailboxes in the reader's VRAM, the rest in host memory (3.0 MiB each)
+nemochonk: no peer access between the two cards both ways: the fused exchange through host memory (G9_NEMO_COMM=1: CommN)
+weights: 421 matrices + 538 arrays, 2.47 GB on the device, 1.7 s
+nemochonk: MXFP4 ExpCache 293/512 experts/layer in HBM2 (57.2%), 12.77 GiB HBM2 + 9.59 GiB GTT/card, repacked in 9.2 s (promote=16, max_swaps=16, mv9=1, graph=1)
+nemochonk: KV cache f16, 8 layers x 512 tokens, 512 B a row: 4.0 MiB a card; indexer keys 1.0 MiB
+nemochonk: 2 cards, f16 KV cache, prefill chunk 128
+kld: /mnt/nvme/models/nemochonk/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf vs /home/bryan/src/g9r/kld/nemochonk-ud-q4kxl.kldbase
+  n_ctx 512, 4 chunks (running 4), vocab 262144, add_bos 1, scored 255 per chunk (from position 256)
+  chunk 0: mean KLD 0.003346, same top 96.86%  (172.4 tok/s so far)
+  chunk 1: mean KLD 0.004286, same top 96.47%  (181.0 tok/s so far)
+  chunk 2: mean KLD 0.005615, same top 96.47%  (183.2 tok/s so far)
+  chunk 3: mean KLD 0.004790, same top 94.90%  (187.2 tok/s so far)
+RESULT positions 1020
+  Mean KLD: 0.004509 +- 0.000231
+  Median KLD: 0.002652
+  99.0% KLD: 0.032575
+  Maximum KLD: 0.103210
+  Same top p: 96.176 %
+  PPL(ours) 5.0996  PPL(base) 5.0791  RMS dp 2.3611 %
+KLD GATE PASS (mean <= 0.01, same top >= 95%)
+mi25-thermal: 0000:19:00.0: peak edge 53 C, junction 61 C, HBM 52 C, 190 W (mean 57 W over 29 s), cap 250 W
+mi25-thermal: 0000:67:00.0: peak edge 54 C, junction 63 C, HBM 55 C, 211 W (mean 60 W over 29 s), cap 250 W
+
+=== g9-kld q8_0 dec ===
+fit: tensor split: card 0 (rank 0): weights 2.5 GB, KV 6.3 KiB a token, 17.1 GB free (most that fits: --ctx 1048576)
+fit: tensor split: card 1 (rank 1): weights 2.5 GB, KV 6.3 KiB a token, 17.1 GB free (most that fits: --ctx 1048576)
+fit: weights 2.5 GB + buffers 0.7 GB + KV 6 KiB a token x 512 tokens: 3.2 of 17.1 GB free (most that fits: --ctx 2173952)
+fit: experts at --ctx 512: about 297 of 512 a layer in HBM2 (58.0%), 12.94 GiB HBM2 + 9.41 GiB pinned host memory (GTT) a card
+nemochonk: 2 cards (dev 0, dev 1), ctx 512, trunk tensor-split, expert ff 4096 (2048/card)
+g9: CommN: 2 ranks, butterfly all-reduce, 0 of 2 mailboxes in the reader's VRAM, the rest in host memory (3.0 MiB each)
+nemochonk: no peer access between the two cards both ways: the fused exchange through host memory (G9_NEMO_COMM=1: CommN)
+weights: 421 matrices + 538 arrays, 2.47 GB on the device, 1.8 s
+nemochonk: MXFP4 ExpCache 293/512 experts/layer in HBM2 (57.2%), 12.77 GiB HBM2 + 9.59 GiB GTT/card, repacked in 9.0 s (promote=16, max_swaps=16, mv9=1, graph=1)
+nemochonk: KV cache q8_0, 8 layers x 512 tokens, 272 B a row: 2.9 MiB a card (0.8 of it the fp16 window: the first 8 and the last 64 tokens), fp16 rows would take 4.0; indexer keys 1.0 MiB
+nemochonk: 2 cards, q8_0 KV cache, prefill chunk 128
+kld: /mnt/nvme/models/nemochonk/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf vs /home/bryan/src/g9r/kld/nemochonk-ud-q4kxl.kldbase
+  n_ctx 512, 4 chunks (running 4), vocab 262144, add_bos 1, scored 255 per chunk (from position 256)
+  chunk 0: mean KLD 0.001157, same top 98.82%  (36.2 tok/s so far)
+  chunk 1: mean KLD 0.001538, same top 98.04%  (40.0 tok/s so far)
+  chunk 2: mean KLD 0.002804, same top 98.04%  (41.5 tok/s so far)
+  chunk 3: mean KLD 0.000802, same top 98.43%  (42.9 tok/s so far)
+RESULT positions 1020
+  Mean KLD: 0.001575 +- 0.000137
+  Median KLD: 0.000454
+  99.0% KLD: 0.019220
+  Maximum KLD: 0.059685
+  Same top p: 98.333 %
+  PPL(ours) 5.0969  PPL(base) 5.0791  RMS dp 1.3089 %
+KLD GATE PASS (mean <= 0.01, same top >= 95%)
+mi25-thermal: 0000:19:00.0: peak edge 56 C, junction 64 C, HBM 63 C, 145 W (mean 91 W over 65 s), cap 250 W
+mi25-thermal: 0000:67:00.0: peak edge 59 C, junction 65 C, HBM 66 C, 147 W (mean 95 W over 65 s), cap 250 W
+
+=== g9-kld q8_0 pf ===
+fit: tensor split: card 0 (rank 0): weights 2.5 GB, KV 6.3 KiB a token, 17.1 GB free (most that fits: --ctx 1048576)
+fit: tensor split: card 1 (rank 1): weights 2.5 GB, KV 6.3 KiB a token, 17.1 GB free (most that fits: --ctx 1048576)
+fit: weights 2.5 GB + buffers 0.7 GB + KV 6 KiB a token x 512 tokens: 3.2 of 17.1 GB free (most that fits: --ctx 2173952)
+fit: experts at --ctx 512: about 297 of 512 a layer in HBM2 (58.0%), 12.94 GiB HBM2 + 9.41 GiB pinned host memory (GTT) a card
+nemochonk: 2 cards (dev 0, dev 1), ctx 512, trunk tensor-split, expert ff 4096 (2048/card)
+g9: CommN: 2 ranks, butterfly all-reduce, 0 of 2 mailboxes in the reader's VRAM, the rest in host memory (3.0 MiB each)
+nemochonk: no peer access between the two cards both ways: the fused exchange through host memory (G9_NEMO_COMM=1: CommN)
+weights: 421 matrices + 538 arrays, 2.47 GB on the device, 1.8 s
+nemochonk: MXFP4 ExpCache 293/512 experts/layer in HBM2 (57.2%), 12.77 GiB HBM2 + 9.59 GiB GTT/card, repacked in 8.5 s (promote=16, max_swaps=16, mv9=1, graph=1)
+nemochonk: KV cache q8_0, 8 layers x 512 tokens, 272 B a row: 2.9 MiB a card (0.8 of it the fp16 window: the first 8 and the last 64 tokens), fp16 rows would take 4.0; indexer keys 1.0 MiB
+nemochonk: 2 cards, q8_0 KV cache, prefill chunk 128
+kld: /mnt/nvme/models/nemochonk/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf vs /home/bryan/src/g9r/kld/nemochonk-ud-q4kxl.kldbase
+  n_ctx 512, 4 chunks (running 4), vocab 262144, add_bos 1, scored 255 per chunk (from position 256)
+  chunk 0: mean KLD 0.003028, same top 95.69%  (164.4 tok/s so far)
+  chunk 1: mean KLD 0.004249, same top 96.08%  (174.5 tok/s so far)
+  chunk 2: mean KLD 0.006553, same top 97.65%  (177.9 tok/s so far)
+  chunk 3: mean KLD 0.004531, same top 94.51%  (180.6 tok/s so far)
+RESULT positions 1020
+  Mean KLD: 0.004590 +- 0.000258
+  Median KLD: 0.002514
+  99.0% KLD: 0.034919
+  Maximum KLD: 0.161927
+  Same top p: 95.980 %
+  PPL(ours) 5.1114  PPL(base) 5.0791  RMS dp 2.4491 %
+KLD GATE PASS (mean <= 0.01, same top >= 95%)
+mi25-thermal: 0000:19:00.0: peak edge 52 C, junction 60 C, HBM 51 C, 192 W (mean 58 W over 29 s), cap 250 W
+mi25-thermal: 0000:67:00.0: peak edge 53 C, junction 62 C, HBM 55 C, 196 W (mean 59 W over 29 s), cap 250 W
+
+=== g9-kld rotor4 dec ===
+fit: tensor split: card 0 (rank 0): weights 2.5 GB, KV 4.3 KiB a token, 17.1 GB free (most that fits: --ctx 1048576)
+fit: tensor split: card 1 (rank 1): weights 2.5 GB, KV 4.3 KiB a token, 17.1 GB free (most that fits: --ctx 1048576)
+fit: weights 2.5 GB + buffers 0.7 GB + KV 4 KiB a token x 512 tokens: 3.2 of 17.1 GB free (most that fits: --ctx 3195904)
+fit: experts at --ctx 512: about 297 of 512 a layer in HBM2 (58.0%), 12.94 GiB HBM2 + 9.41 GiB pinned host memory (GTT) a card
+nemochonk: 2 cards (dev 0, dev 1), ctx 512, trunk tensor-split, expert ff 4096 (2048/card)
+g9: CommN: 2 ranks, butterfly all-reduce, 0 of 2 mailboxes in the reader's VRAM, the rest in host memory (3.0 MiB each)
+nemochonk: no peer access between the two cards both ways: the fused exchange through host memory (G9_NEMO_COMM=1: CommN)
+weights: 421 matrices + 538 arrays, 2.47 GB on the device, 1.9 s
+nemochonk: MXFP4 ExpCache 293/512 experts/layer in HBM2 (57.2%), 12.77 GiB HBM2 + 9.59 GiB GTT/card, repacked in 8.6 s (promote=16, max_swaps=16, mv9=1, graph=1)
+nemochonk: KV cache rotor4, 8 layers x 512 tokens, 144 B a row: 1.9 MiB a card (0.8 of it the fp16 window: the first 8 and the last 64 tokens), fp16 rows would take 4.0; indexer keys 1.0 MiB
+nemochonk: 2 cards, rotor4 KV cache, prefill chunk 128
+kld: /mnt/nvme/models/nemochonk/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf vs /home/bryan/src/g9r/kld/nemochonk-ud-q4kxl.kldbase
+  n_ctx 512, 4 chunks (running 4), vocab 262144, add_bos 1, scored 255 per chunk (from position 256)
+  chunk 0: mean KLD 0.001873, same top 98.43%  (36.5 tok/s so far)
+  chunk 1: mean KLD 0.002298, same top 98.04%  (40.1 tok/s so far)
+  chunk 2: mean KLD 0.004128, same top 98.04%  (41.7 tok/s so far)
+  chunk 3: mean KLD 0.001628, same top 97.25%  (43.0 tok/s so far)
+RESULT positions 1020
+  Mean KLD: 0.002482 +- 0.000224
+  Median KLD: 0.000763
+  99.0% KLD: 0.032175
+  Maximum KLD: 0.106932
+  Same top p: 97.941 %
+  PPL(ours) 5.1035  PPL(base) 5.0791  RMS dp 1.6421 %
+KLD GATE PASS (mean <= 0.01, same top >= 95%)
+mi25-thermal: 0000:19:00.0: peak edge 56 C, junction 63 C, HBM 63 C, 143 W (mean 97 W over 65 s), cap 250 W
+mi25-thermal: 0000:67:00.0: peak edge 58 C, junction 66 C, HBM 66 C, 144 W (mean 99 W over 65 s), cap 250 W
+
+=== g9-kld rotor4 pf ===
+fit: tensor split: card 0 (rank 0): weights 2.5 GB, KV 4.3 KiB a token, 17.1 GB free (most that fits: --ctx 1048576)
+fit: tensor split: card 1 (rank 1): weights 2.5 GB, KV 4.3 KiB a token, 17.1 GB free (most that fits: --ctx 1048576)
+fit: weights 2.5 GB + buffers 0.7 GB + KV 4 KiB a token x 512 tokens: 3.2 of 17.1 GB free (most that fits: --ctx 3195904)
+fit: experts at --ctx 512: about 297 of 512 a layer in HBM2 (58.0%), 12.94 GiB HBM2 + 9.41 GiB pinned host memory (GTT) a card
+nemochonk: 2 cards (dev 0, dev 1), ctx 512, trunk tensor-split, expert ff 4096 (2048/card)
+g9: CommN: 2 ranks, butterfly all-reduce, 0 of 2 mailboxes in the reader's VRAM, the rest in host memory (3.0 MiB each)
+nemochonk: no peer access between the two cards both ways: the fused exchange through host memory (G9_NEMO_COMM=1: CommN)
+weights: 421 matrices + 538 arrays, 2.47 GB on the device, 1.8 s
+nemochonk: MXFP4 ExpCache 293/512 experts/layer in HBM2 (57.2%), 12.77 GiB HBM2 + 9.59 GiB GTT/card, repacked in 8.6 s (promote=16, max_swaps=16, mv9=1, graph=1)
+nemochonk: KV cache rotor4, 8 layers x 512 tokens, 144 B a row: 1.9 MiB a card (0.8 of it the fp16 window: the first 8 and the last 64 tokens), fp16 rows would take 4.0; indexer keys 1.0 MiB
+nemochonk: 2 cards, rotor4 KV cache, prefill chunk 128
+kld: /mnt/nvme/models/nemochonk/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf vs /home/bryan/src/g9r/kld/nemochonk-ud-q4kxl.kldbase
+  n_ctx 512, 4 chunks (running 4), vocab 262144, add_bos 1, scored 255 per chunk (from position 256)
+  chunk 0: mean KLD 0.003807, same top 96.86%  (168.5 tok/s so far)
+  chunk 1: mean KLD 0.004375, same top 97.25%  (177.1 tok/s so far)
+  chunk 2: mean KLD 0.005920, same top 96.86%  (180.2 tok/s so far)
+  chunk 3: mean KLD 0.004919, same top 96.08%  (182.7 tok/s so far)
+RESULT positions 1020
+  Mean KLD: 0.004755 +- 0.000207
+  Median KLD: 0.002786
+  99.0% KLD: 0.033119
+  Maximum KLD: 0.066088
+  Same top p: 96.765 %
+  PPL(ours) 5.1149  PPL(base) 5.0791  RMS dp 2.2559 %
+KLD GATE PASS (mean <= 0.01, same top >= 95%)
+mi25-thermal: 0000:19:00.0: peak edge 53 C, junction 62 C, HBM 54 C, 176 W (mean 58 W over 29 s), cap 250 W
+mi25-thermal: 0000:67:00.0: peak edge 54 C, junction 63 C, HBM 57 C, 168 W (mean 59 W over 29 s), cap 250 W
+
+# NemoChonk-Nano-95B v0.17 dual-MI25 verification (2026-12-27T14:20:18Z)
+# commit: 6ac7b63
+=== g9-nemo-spec-test (G9_KV=f16) ===
+nemochonk: 2 cards (dev 0, dev 1), ctx 4096, trunk tensor-split, expert ff 4096 (2048/card)
+g9: CommN: 2 ranks, butterfly all-reduce, 0 of 2 mailboxes in the reader's VRAM, the rest in host memory (3.0 MiB each)
+nemochonk: no peer access between the two cards both ways: the fused exchange through host memory (G9_NEMO_COMM=1: CommN)
+weights: 421 matrices + 538 arrays, 2.47 GB on the device, 1.8 s
+nemochonk: verify staging: 16 slots, 25.5 MiB HBM2 a card, for GTT experts that several columns pick
+nemochonk: MXFP4 ExpCache 279/512 experts/layer in HBM2 (54.5%), 12.59 GiB HBM2 + 10.56 GiB GTT/card, repacked in 8.8 s (promote=16, max_swaps=16, mv9=1, graph=1)
+nemochonk: KV cache f16, 8 layers + MTP x 4096 tokens, 512 B a row: 36.0 MiB a card; indexer keys 9.0 MiB
+nemochonk: verify up to 16 columns: GDP states 15.1 MiB + a pass's inputs 16.6 MiB + logits 8.0 MiB a card (32 GDP layers)
+nemochonk: MTP block blk.40.: 59.1 MiB dense + 5.0 MiB KV / indexer in HBM2 a card, experts 816.0 MiB a card (279 of 512 in HBM2 at the start)
+
+== prompt 1: 300 tokens, 128 generated (positions within the indexer's top 2048)
+  stress: passes by width 0 2 0 0 2 2 1 4 0 1 1 2 1 3 1 2
+
+== prompt 2: 32 tokens, 128 generated (positions within the indexer's top 2048)
+2 cards, exchange: fused, graphs on
+prompt 1 plain        0/128 token diffs, 0/128 logits rows differ between two runs   40.8 tok/s
+prompt 1 stress       0/127 logits rows differ from plain decode (bits)
+prompt 1 lookup       0/256 token diffs   106.1 tok/s (2.60x)   9 passes + 18 plain steps, lookup 100/124 accepted in 9
+prompt 1 mtp          0/256 token diffs   93.5 tok/s (2.29x)   34 passes + 0 plain steps, d0 100.0% (34/34), d1 94.1% (32/34), d2 81.8% (27/33)
+prompt 1 mtp+lookup   0/256 token diffs   149.3 tok/s (3.66x)   15 passes + 0 plain steps, lookup 94/120 accepted in 9, d0 100.0% (6/6), d1 100.0% (6/6), d2 100.0% (6/6)
+  stress: passes by width 0 2 0 0 2 2 1 4 0 1 1 2 1 3 1 2
+prompt 2 plain        0/128 token diffs, 0/128 logits rows differ between two runs   39.3 tok/s
+prompt 2 stress       0/127 logits rows differ from plain decode (bits)
+prompt 2 lookup       0/256 token diffs   44.8 tok/s (1.14x)   1 passes + 124 plain steps, lookup 2/15 accepted in 1
+prompt 2 mtp          0/256 token diffs   46.7 tok/s (1.19x)   63 passes + 1 plain steps, d0 57.1% (36/63), d1 28.6% (18/63), d2 14.3% (9/63)
+prompt 2 mtp+lookup   0/256 token diffs   50.2 tok/s (1.28x)   63 passes + 1 plain steps, lookup 2/15 accepted in 1, d0 56.5% (35/62), d1 27.4% (17/62), d2 14.5% (9/62)
+PASS
+mi25-thermal: 0000:19:00.0: peak edge 59 C, junction 68 C, HBM 65 C, 171 W (mean 109 W over 83 s), cap 250 W
+mi25-thermal: 0000:67:00.0: peak edge 62 C, junction 70 C, HBM 70 C, 178 W (mean 112 W over 83 s), cap 250 W
+
+=== g9-nemo-spec-test (G9_KV=rotor4) ===
+nemochonk: 2 cards (dev 0, dev 1), ctx 4096, trunk tensor-split, expert ff 4096 (2048/card)
+g9: CommN: 2 ranks, butterfly all-reduce, 0 of 2 mailboxes in the reader's VRAM, the rest in host memory (3.0 MiB each)
+nemochonk: no peer access between the two cards both ways: the fused exchange through host memory (G9_NEMO_COMM=1: CommN)
+weights: 421 matrices + 538 arrays, 2.47 GB on the device, 1.9 s
+nemochonk: verify staging: 16 slots, 25.5 MiB HBM2 a card, for GTT experts that several columns pick
+nemochonk: MXFP4 ExpCache 279/512 experts/layer in HBM2 (54.5%), 12.59 GiB HBM2 + 10.56 GiB GTT/card, repacked in 8.4 s (promote=16, max_swaps=16, mv9=1, graph=1)
+nemochonk: KV cache rotor4, 8 layers + MTP x 4096 tokens, 144 B a row: 11.0 MiB a card (0.9 of it the fp16 window: the first 8 and the last 64 tokens), fp16 rows would take 36.0; indexer keys 9.0 MiB
+nemochonk: verify up to 16 columns: GDP states 15.1 MiB + a pass's inputs 16.6 MiB + logits 8.0 MiB a card (32 GDP layers)
+nemochonk: MTP block blk.40.: 59.1 MiB dense + 2.1 MiB KV / indexer in HBM2 a card, experts 816.0 MiB a card (279 of 512 in HBM2 at the start)
+
+== prompt 1: 300 tokens, 128 generated (positions within the indexer's top 2048)
+  stress: passes by width 0 2 0 0 2 2 1 4 0 1 1 2 1 3 1 2
+2 cards, exchange: fused, graphs on
+prompt 1 plain        0/128 token diffs, 0/128 logits rows differ between two runs   41.3 tok/s
+prompt 1 stress       0/127 logits rows differ from plain decode (bits)
+prompt 1 lookup       0/256 token diffs   105.1 tok/s (2.54x)   9 passes + 18 plain steps, lookup 100/124 accepted in 9
+prompt 1 mtp          0/256 token diffs   96.6 tok/s (2.34x)   32 passes + 0 plain steps, d0 100.0% (32/32), d1 100.0% (32/32), d2 96.9% (31/32)
+prompt 1 mtp+lookup   0/256 token diffs   143.3 tok/s (3.47x)   15 passes + 0 plain steps, lookup 94/120 accepted in 9, d0 100.0% (6/6), d1 100.0% (6/6), d2 100.0% (6/6)
+
+== prompt 2: 32 tokens, 128 generated (positions within the indexer's top 2048)
+  stress: passes by width 0 2 0 0 2 2 1 4 0 1 1 2 1 3 1 2
+prompt 2 plain        0/128 token diffs, 0/128 logits rows differ between two runs   39.2 tok/s
+prompt 2 stress       0/127 logits rows differ from plain decode (bits)
+prompt 2 lookup       0/256 token diffs   44.4 tok/s (1.13x)   1 passes + 124 plain steps, lookup 2/15 accepted in 1
+prompt 2 mtp          0/256 token diffs   45.0 tok/s (1.15x)   65 passes + 0 plain steps, d0 53.8% (35/65), d1 26.2% (17/65), d2 15.4% (10/65)
+prompt 2 mtp+lookup   0/256 token diffs   48.3 tok/s (1.23x)   64 passes + 0 plain steps, lookup 2/15 accepted in 1, d0 54.0% (34/63), d1 27.0% (17/63), d2 15.9% (10/63)
+PASS
+mi25-thermal: 0000:19:00.0: peak edge 58 C, junction 67 C, HBM 64 C, 177 W (mean 110 W over 84 s), cap 250 W
+mi25-thermal: 0000:67:00.0: peak edge 60 C, junction 70 C, HBM 69 C, 178 W (mean 113 W over 84 s), cap 250 W
