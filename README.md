@@ -8,7 +8,7 @@
 
 <br/>
 
-[![Latest Release](https://img.shields.io/badge/release-v0.16-10b981.svg)](https://github.com/vega-bench/ruby-gfx900/releases/latest)
+[![Latest Release](https://img.shields.io/badge/release-v0.17-10b981.svg)](https://github.com/vega-bench/ruby-gfx900/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![GPU: gfx900](https://img.shields.io/badge/GPU-MI25%20%2F%20WX%209100%20%2F%20Vega%2010-e11d48.svg)](#hardware-tested)
 [![ROCm 6.3.4](https://img.shields.io/badge/ROCm-6.3.4%20GHCR%20Docker-6366f1.svg)](#quickstart-prebuilt-docker--rocm-634)
@@ -39,7 +39,7 @@
 
 | Qwen4-35B-A3B (MoE + MTP) | Muse Glimmer 1.5 30B (Dense + DFlash-2) | NemoChonk-Nano-95B (95B MXFP4 MoE) | Qwen3.8-27B (Dense + MTP) | Total GPU Cost & Memory |
 | :---: | :---: | :---: | :---: | :---: |
-| **179–230 tok/s** cold code<br/>**453–485 tok/s** Claude Code edits<br/>**1,689–1,961 tok/s** prefill | **104.7 tok/s** cold code · **70.1 tok/s** chat<br/>**111.8–276 tok/s** Claude Code edits<br/>**132.8 tok/s** 4-slot · **560 tok/s** prefill<br/>*(4.15M max ctx w/ `G9_GL_KV=rotor4`)* | **80.5–114.8 tok/s** MTP-3 + lookup (`2.83×`)<br/>**58.3 tok/s** warm-profile plain (`35.9–41` cold)<br/>**284–353 tok/s** prefill (`>2K` sparse)<br/>*(53.4 GB GGUF · HBM2+GTT ExpCache · `rotor4` KV)* | **41–42 tok/s** MTP decode<br/>**324 tok/s** `pp2048` prefill<br/>*(also runs single-card 16 GiB)* | **~$240–$300** for 2× MI25<br/>*(32 GiB HBM2 · 968 GB/s)*<br/>**Prebuilt ROCm 6.3.4 Docker** |
+| **179–230 tok/s** cold code (`Q4_K_XL`)<br/>**161.6 tok/s** `UD-Q5_K_XL` (`Q6_K` rsplit)<br/>**453–485 tok/s** Claude Code edits<br/>**1,689–1,961 tok/s** prefill | **104.7 tok/s** cold code · **70.1 tok/s** chat<br/>**111.8–276 tok/s** Claude Code edits<br/>**125.0–132.8 tok/s** 4-slot · **560 tok/s** prefill<br/>*(970K f16 / 4.15M `rotor4` max ctx)* | **98.8–148.1 tok/s** MTP-3 + lookup (`3.61×`)<br/>**58.3 tok/s** warm-profile plain (`45.1` 5K radix)<br/>**284–353 tok/s** prefill · **5.6 ms** `--chat-resume`<br/>*(53.4 GB GGUF · HBM2+GTT ExpCache · `rotor4` KV)* | **41–42 tok/s** MTP decode<br/>**324 tok/s** `pp2048` prefill<br/>**178.4 tok/s** Inkling `IQ3_S` prefill (`2.13×`)<br/>*(also runs single-card 16 GiB)* | **~$240–$300** for 2× MI25<br/>*(32 GiB HBM2 · 968 GB/s)*<br/>**Prebuilt ROCm 6.3.4 Docker** |
 
 ---
 
@@ -72,6 +72,8 @@ All benchmarks below were measured on **2× AMD Instinct MI25** (flashed WX 9100
 | `ruby-gfx900` (`--mtp auto`, 12-07 `Q8_0` head) | Cold greedy code (`g9-gen` / SDK) | 196K | **204.4 / 230.1** | Client wall clock `179–230 tok/s` depending on prompt |
 | `ruby-gfx900` (`--mtp auto`) | Sampled `t=1` (code / reasoning / 25K ctx) | 196K | **203.5 / 166.1 / 165.3** | Production sampling (`t=1.0, p=0.95, k=20`) |
 | `ruby-gfx900` (`--mtp auto` + `G9_LOOKUP_STRIP=1`) | Claude Code `Read → Write` / plain / 28K edit | 196K | **468.1 / 471.9 / 484.8** | Official Anthropic SDK client clock: **452.9 ± 8.4 tok/s** |
+| `ruby-gfx900` (`--mtp auto`, `UD-Q5_K_XL` `Q6_K` rsplit) | Cold greedy code (`g9-gen`) | 196K | **161.6** | Zero-spill rolled `Q6_K` gate/up (`0/15` diffs, `15.5 GiB`/card) |
+| `ruby-gfx900` (`--mtp auto`, `G9_PEN_MTP=1`) | Penalized (`repeat`/`presence`/`frequency`) | 196K | **145.6–152.7** | **+60–67%** vs plain (`90.9–94.0 tok/s`), `0` diffs via row-split `gather_rows` |
 | `ruby-gfx900` (`--slots 4`, host-KV / `q8_0`+MTP) | 4 concurrent chats (aggregate) | 4 slots | **238–239 / 220–228** | Bit-identical to solo replies (`15.6 GiB` VRAM/card) |
 | `ruby-gfx900` Prefill (`pp512` / `pp2048` / `pp8192`) | Prompt processing | 196K | **1,505 / 1,961 / 1,689** | FP16 rocBLAS GEMM + symmetric P2P (`~22 s` model load) |
 
@@ -86,7 +88,7 @@ Dense 52-layer QAT INT4 `Q4_K` with tensor-split, adaptive DFlash-2 speculation,
 | `llama.cpp` Vulkan baseline (250 W) | Dense 30B decode | **25.6 tok/s** | Reference on same dual MI25s |
 | `ruby-gfx900` + adaptive DFlash-2 (`g9-gen`) | Cold code / cold chat | **104.7 / 70.1 tok/s** | Greedy & seeded bit-exact (`g9-server` chat: **57–63 tok/s**) |
 | `ruby-gfx900` + DFlash-2 + `G9_LOOKUP_STRIP=1` | Claude Code `Read → Write` edit | **111.8–276 tok/s** | Single-pass 15-draft verify (**4.4×+ Vulkan**) |
-| `ruby-gfx900` multi-slot (`--slots 4`) | `decode_batch` / e2e `g9-server` | **132.8 / 97.4 tok/s** | **3.20×** solo plain decode (`0/23` diffs; `G9_GL_KV=rotor4` saves **3.5 GiB/card (7.0 GiB total)** at `4×196K`, `130.9 tok/s` 4-slot) |
+| `ruby-gfx900` multi-slot (`--slots 4`, `G9_GL_BATCH_SPEC=1`) | `decode_batch` / concurrent `g9-server` (`verify_batch`) | **132.8 / 125.0 tok/s** | **+27.1%** concurrent 4-slot vs plain (`98.4 → 125.0`, `0` diffs; `G9_GL_KV=rotor4` saves **3.5 GiB/card (7.0 GiB total)** at `4×196K`, `130.9 tok/s` 4-slot) |
 | `ruby-gfx900` long-context (`k_gl_attn_v2`) | 60K-ctx `W=16` verify / plain decode | **42.9 / 34.7 tok/s** | 0 VGPR spills (`0/24` `--check-n` diffs at 1K & 30K) |
 | `ruby-gfx900` Prefill (`pp1024` / `pp2402` / `pp354`) | Prompt processing | **560.0 / 526.6 / 451.8 tok/s** | KLD `0.000430` (`48/48` top-1 match vs decode) |
 | `ruby-gfx900` Dual-card GPU ViT-G/14 Vision | Image encode (`256²` / `896²`) | **0.34 s / 1.54 s** | **Up to 339× faster than CPU** (`896²`: 1.54 vs 521 s, cos `0.99965`) |
@@ -99,8 +101,8 @@ Dense 52-layer QAT INT4 `Q4_K` with tensor-split, adaptive DFlash-2 speculation,
 | :--- | :--- | ---: | :--- |
 | Plain `decode()` (`f16` / `rotor4` KV) | Cold decode (`<2K` / `5.1K` sparse) | **40.6–41.3 / 35.0 tok/s** | `0/127` bit-exact logit diffs across verify widths `1..16` |
 | Warm-start `G9_EXP_PROFILE` (64K ctx) | Plain decode (no MTP) | **58.3 tok/s** | **+81.6%** vs `32.1` cold (`100%` HBM2 hits, `0` swaps, bit-identical) |
-| Native `blk.40` MTP-3 (`--mtp auto`) | Code (`<2K`) / cold 5.1K prose | **80.5–86.1 / 46.7 tok/s** | **1.99–2.09×** (`d0` 100%, `d1` 94–100%, `d2` 82–97%); `0/256` diffs |
-| MTP-3 + Stacked Lookup (`G9_LOOKUP_STRIP=1`) | Code / edit (`g9-nemo-spec-test`) | **110.8–114.8 tok/s** | **2.69–2.83×** (`0/256` diffs); live `g9-server` cross-turn **64.3 tok/s** |
+| Native `blk.40` MTP-3 (`--mtp auto`) | Code (`<2K`) / cold 5.1K radix (`G9_NEMO_TOPK_RADIX=1`) | **97.8–99.8 / 45.1–46.7 tok/s** | **2.38–2.46×** (`d0` 100%, `d1` 100%, `d2` 96.9%); **+6.6%** at 5K via 6-pass radix top-K; `0/256` diffs |
+| MTP-3 + Stacked Lookup (`G9_NEMO_STAGE_GTT=1`) | Code / edit (`g9-nemo-spec-test`) | **146.4–148.1 tok/s** | **3.61×** (`0/256` diffs, `12,492` PCIe reads/card saved via cold GTT verify staging); live `g9-server` `--chat-resume` restores `1,505` tok in **`5.6 ms`** (**44×** faster divergent prefill) |
 | Prefill (`pp512` / `pp2048` / `pp3418`) | Prompt processing | **284.3 / 304.2 / 353.1 tok/s** | `--check-pf` PASS (`mean KLD 0.005082`, `94.1%` top-1) |
 
 ### 4. Qwen3.8-27B Dense (`UD-Q6_K`, `G9_TSPLIT=0,1`)
@@ -261,11 +263,11 @@ Read the full methodology, thermal/power breakdown, and `llama-benchy` `e2e_ttft
    * **Multi-peer Elastic HBM2/GTT `ExpCache` + warm-start profiles** (`G9_EXP_ELASTIC=1`, `G9_EXP_PROFILE`, 2–8 symmetric cards): graph-safe dynamic HBM2↔GTT expert sizing (bit-identical `G9_LOGIT_HASH`) and checksummed per-layer hot-expert warm starts (**+81.6%** cold-to-warm NemoChonk decode)
    * Multi-card `g9-info MODEL.gguf --fit gpu` sizing for every 1–8 card split mode before launch ([`docs/multi-gpu.md`](docs/multi-gpu.md))
 3. **NemoChonk-Nano-95B & Muse Glimmer 1.5:**
-   * Full 95.2B MXFP4 MoE engine (`arch "nemochonk"`) with zero-scratch `pk_vperm` kernels, HIP-graphed `verify_n` + exact GDP state rollback, native `blk.40` MTP-3 auto-pickup (**114.8 tok/s** MTP+lookup), Mistral v15 chat/thinking/grammars, and `rotor4` KV
-   * Full dense 30B Muse Glimmer 1.5 engine with adaptive DFlash-2 verify widths (`G9_GL_DFL_ADAPT=1`), spill-free long-context attention (`k_gl_attn_v2`), mixed-precision global `rotor4` KV + FP16 SWA rings, native ATEM tool/JSON grammars, `thinking.budget_tokens`, and dual-card window-split GPU ViT-G/14 vision (`G9_VISION_GPU=1`, `G9_VISION_DUAL=1`)
-4. **Coding-Agent Acceleration & Claude Code `/v1/messages`:**
-   * `G9_LOOKUP_STRIP=1` + **stacked zero-VRAM `NgramModPool` / `NgramMapK4v`** (`G9_NGRAM_STACK=1`): lossless line-number-stripped shadow prompts plus shared cross-turn rolling-hash & dominance-gated n-gram tables, verifying up to 24 tokens in one pass (`NMAX=24`)
-   * Drop-in `/v1/messages` support for `defer_loading` / `ToolSearch` prefix preservation, `tool_reference`, `output_config.effort`, `thinking.budget_tokens`, `system`/`developer` roles, and lock-free `GET /slots` telemetry
+   * Full 95.2B MXFP4 MoE engine (`arch "nemochonk"`) with zero-scratch `pk_vperm` kernels, 6-pass radix Sparse-MQA top-K (`G9_NEMO_TOPK_RADIX=1`), graph-safe device cold-GTT verify staging (`k_nemo_stage_cold`), P2P-auto `CommN`, HIP-graphed `verify_n` + exact GDP state rollback, native `blk.40` MTP-3 auto-pickup (**148.1 tok/s** MTP+lookup), prompt checkpoints & `--chat-resume` (`5.6 ms` restore), Mistral v15 chat/thinking/grammars, and `rotor4` KV
+   * Full dense 30B Muse Glimmer 1.5 engine with adaptive DFlash-2 verify widths (`G9_GL_DFL_ADAPT=1`), compact 8-row DFlash-2 `lm_head` (`G9_DFL_COMPACT_HEAD=1`), multi-slot speculative `verify_batch` (`G9_GL_BATCH_SPEC=1`, **+27.1%** 4-slot throughput), spill-free long-context attention (`k_gl_attn_v2`), mixed-precision global `rotor4` KV + FP16 SWA rings, native ATEM tool/JSON grammars, `thinking.budget_tokens`, and dual-card window-split GPU ViT-G/14 vision (`G9_VISION_GPU=1`, `G9_VISION_DUAL=1`)
+4. **Coding-Agent Acceleration, OpenAI Responses API & Claude Code `/v1/messages`:**
+   * `G9_LOOKUP_STRIP=1` + **stacked zero-VRAM `NgramModPool` / `NgramMapK4v`** (`G9_NGRAM_STACK=1`) across Qwen4, Qwen3.8-27B, Muse Glimmer, and NemoChonk, plus **`G9_PEN_MTP=1`** keeping MTP active under repeat/presence/frequency penalties (**+60–67%**, `0` diffs)
+   * **OpenAI Responses API** (`POST /v1/responses` + `/v1/responses/input_tokens`) for Codex CLI & OpenAI Agents SDK, **external Jinja templates** (`--chat-template-file` / `--chat-template-kwargs`), and drop-in `/v1/messages` support (`seed`, `defer_loading` / `ToolSearch` prefix preservation, `tool_reference`, `output_config.effort`, `thinking.budget_tokens`, `system`/`developer` roles, and lock-free `GET /slots` telemetry)
 5. **Fast Builds, Auto-Tuner & Hardware Tooling:**
    * 51-unit `src/kernels/mv/*.hip` split (~8 min cold kernel build on 4 cores), ABBA thermal-guarded auto-tuner ([`tune/autotune.py`](tune/autotune.py)), prebuilt GHCR Docker images + Linux `x86_64` tarballs, and [`mi25-kit/`](mi25-kit/) (`vega10_avfs_keep` DKMS module, 16 GiB ReBAR guide, thermal watchdog, and power-cap sweep scripts)
 
