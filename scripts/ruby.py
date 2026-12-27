@@ -26,14 +26,25 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 GB = 1e9
-TIERS = ["2x32", "1x32", "2x16", "1x16"]          # tried in this order: the biggest the machine has first
+# tried in this order. 32 GB cards first: what fits one or two of them needs no wider split; then the most 16 GB cards
+TIERS = ["2x32", "1x32", "8x16", "4x16", "3x16", "2x16", "1x16"]
+SPLITS = {"layer": "G9_SPLIT", "row": "G9_RSPLIT", "tensor": "G9_TSPLIT"}
+# `ruby add --cards N`: how a family runs over N cards: (split, cards a copy, copies, more settings). As the manifest's tiers.
+LAYOUTS = {
+    "qwen": {n: ("layer", n, 1, {}) for n in (2, 3, 4, 8)},
+    "qwen4": {2: ("row", 2, 1, {"G9_KV_HOST": "1"}), 3: ("layer", 3, 1, {}), 4: ("row", 2, 2, {"G9_KV_HOST": "1"}),
+              8: ("row", 2, 4, {"G9_KV_HOST": "1"})},
+    "glimmer": {2: ("tensor", 2, 1, {}), 4: ("tensor", 2, 2, {}), 8: ("tensor", 2, 4, {})},
+    "nemochonk": {2: ("row", 2, 1, {}), 4: ("row", 4, 1, {}), 8: ("row", 4, 2, {})},
+}
+KV_ENV = {"nemochonk": "G9_KV", "glimmer": "G9_GL_KV"}   # families whose KV cache type is set by a variable (these also have rotor4)
 GFX906_IDS = {"0x66a0", "0x66a1", "0x66a2", "0x66a3", "0x66a7", "0x66af"}   # MI50, MI60, Radeon VII, Radeon Pro VII
 # gfx900 (Vega 10) for an engine built with -DGPU_TARGETS=gfx900: MI25 (0x6860), WX 9100 / MI25 flashed to it (0x6861),
 # other Vega 10 boards (0x6862-0x686f, RX Vega 56 / 64 0x687f). The "gfx906" flag below means "a card this engine runs on".
 GFX900_IDS = {"0x%04x" % d for d in range(0x6860, 0x6870)} | {"0x687f"}
 GFX906_IDS = GFX906_IDS | GFX900_IDS
 AUTO_CTX = 32768                                  # g9-server's default context, lowered to what fits when not given
-IMAGE = "ghcr.io/g0ldd1/ruby-gfx906:latest"
+IMAGE = "ghcr.io/vega-bench/ruby-gfx900:latest"
 DOCKER_RUN = ("docker run --rm -it --device=/dev/kfd --device=/dev/dri --group-add video \\\n"
               "  --group-add $(getent group render | cut -d: -f3) --security-opt seccomp=unconfined \\\n")
 
@@ -264,6 +275,15 @@ def machine_tiers(cards):
     return out
 
 
+def layout_env(kind, n, copies):
+    """the variables that split a model over n cards (the server's devices 0, 1, ...), or run copies of it over n each."""
+    if not kind:
+        return {}
+    if copies > 1:
+        return {"G9_CARDS": ";".join(",".join(str(c * n + i) for i in range(n)) for c in range(copies))}
+    return {SPLITS[kind]: "1,0" if kind == "layer" and n == 2 else ",".join(map(str, range(n)))}
+
+
 def usable_gb(card):
     return card["vram"] / GB - 0.2     # what the fit check sees free on an idle card, less a little room
 
@@ -271,26 +291,27 @@ def usable_gb(card):
 # ----------------------------------------------------------------------------------------------------------- VRAM estimate
 
 def kv_gb(vram, ctx, kv):
-    return ctx * vram["kv_kib"] * 1024 * (0.53 if kv == "q8_0" else 1.0) / GB
+    return ctx * vram["kv_kib"] * 1024 * {"q8_0": 0.53, "rotor4": 0.28}.get(kv, 1.0) / GB
 
 
 def need_gb(vram, ctx, kv, split=False):
-    """estimated VRAM a card for a model at a context (split: each of the two cards). From the fit check's numbers in
-    the manifest; an estimate, the engine's own fit check decides."""
-    if split:
-        return vram["weights_gb"] / 2 + vram["buffers_gb"] + kv_gb(vram, ctx, kv) / 2 + 0.3
-    return vram["weights_gb"] + vram["buffers_gb"] + kv_gb(vram, ctx, kv) + 0.3
+    """estimated VRAM a card for a model at a context (split: the number of cards, True = 2). From the fit check's numbers
+    in the manifest; an estimate, the engine's own fit check decides."""
+    n = 2 if split is True else max(1, int(split))
+    return vram["weights_gb"] / n + vram["buffers_gb"] + kv_gb(vram, ctx, kv) / n + 0.3
 
 
 def max_ctx_est(vram, cap_gb, kv, split=False):
     free = cap_gb - need_gb(vram, 0, kv, split)
-    per = kv_gb(vram, 1, kv) / (2 if split else 1)
+    per = kv_gb(vram, 1, kv) / (2 if split is True else max(1, int(split)))
     return max(0, int(free / per) // 1024 * 1024) if per > 0 else 0
 
 
 def generic_vram(path_size, arch):
     """for a GGUF the manifest doesn't know: weights about the file size, the biggest buffers and KV of its family."""
-    b, kv = {"qwen4": (2.4, 26), "inkling": (4.1, 32)}.get(arch, (3.8, 68))
+    if arch == "nemochonk":       # its experts take the VRAM that is left: two 16 GB cards' worth, not the file's size
+        return {"weights_gb": 26.5, "buffers_gb": 3.0, "kv_kib": 0, "elastic": True, "estimate": True}
+    b, kv = {"qwen4": (2.4, 26), "inkling": (4.1, 32), "glimmer": (5.0, 13)}.get(arch, (3.8, 68))
     return {"weights_gb": round(path_size / GB * 1.05 + 0.4, 1), "buffers_gb": b, "kv_kib": kv, "estimate": True}
 
 
@@ -341,9 +362,9 @@ def plan_pull(man, key, cards, quant=None, ctx=None, vision=True, kv=None, mtp_h
     m = man["models"][key]
     tiers = machine_tiers(cards)
     if not cards:
-        raise ValueError("no gfx906 GPU found (use --vram 32 to plan for another machine)")
+        raise ValueError("no supported GPU found: gfx900 (MI25, WX 9100) or gfx906 (use --vram 32 to plan for another machine)")
     if not tiers:
-        raise ValueError("the GPUs here have under 16 GB; Ruby needs a 16 or 32 GB gfx906 card")
+        raise ValueError("the GPUs here have under 16 GB; Ruby needs a 16 or 32 GB card")
     tier = None
     for t in tiers:
         if t in m["tiers"] and (quant or m["tiers"][t].get("quant")):
@@ -358,27 +379,35 @@ def plan_pull(man, key, cards, quant=None, ctx=None, vision=True, kv=None, mtp_h
         raise ValueError("%s has no quant %s; tested: %s" % (m["title"], q, ", ".join(m["quants"])))
     qd = m["quants"][q]
     kv = kv or t.get("kv", "f16")
-    split = bool(t.get("split"))
+    if kv == "rotor4" and m.get("arch") not in KV_ENV:
+        raise ValueError("--kv rotor4 is for Muse Glimmer and NemoChonk; %s takes f16 or q8_0" % m["title"])
     c = ctx or t.get("ctx")
-    n_need = 2 if split else 1
-    biggest = sorted(cards, key=lambda c_: -c_["vram"])[:n_need]
-    cap = min(usable_gb(x) for x in biggest)
+    by_size = sorted(cards, key=lambda c_: -c_["vram"])
+    # the tier's layout: a split over n cards, in copies; vram is the quant's as that layout loads it
+    kind = "layer" if t.get("split") is True else t.get("split")
+    n, copies = (t.get("cards", 2), t.get("replicas", 1)) if kind else (1, 1)
+    env, vram = dict(t.get("env", {})), dict(qd["vram"])
+    vram.update({k: t[k] for k in ("buffers_gb", "kv_kib") if k in t})
+    vram["weights_gb"] = round(vram["weights_gb"] + t.get("add_weights_gb", 0), 1)
+
+    def fits(v, k):
+        return need_gb(v, c or 4096, kv, k) <= min(usable_gb(x) for x in by_size[:k])
     if quant and quant != t["quant"]:                       # a quant of the user's: check it, split if it needs to
-        if need_gb(qd["vram"], c or 4096, kv) > usable_gb(biggest[0]):
-            if m.get("arch") in ("qwen", "qwen4") and len(cards) >= 2 and \
-                    need_gb(qd["vram"], c or 4096, kv, True) <= min(usable_gb(x) for x in sorted(cards, key=lambda c_: -c_["vram"])[:2]):
-                split, n_need = True, 2
-                biggest = sorted(cards, key=lambda c_: -c_["vram"])[:2]
-                cap = min(usable_gb(x) for x in biggest)
+        if fits(qd["vram"], 1):
+            kind, n, copies, env, vram = None, 1, 1, {}, qd["vram"]
+        elif not kind or not fits(vram, n):
+            if m.get("arch") in ("qwen", "qwen4") and len(cards) >= 2 and fits(qd["vram"], 2):
+                kind, n, copies, env, vram = "layer", 2, 1, {}, qd["vram"]
             else:
                 raise ValueError("%s %s does not fit (about %.1f GB with a %d-token context; %.1f GB on the card)"
-                                 % (m["title"], q, need_gb(qd["vram"], c or 4096, kv), c or 4096, usable_gb(biggest[0])))
-        else:
-            split = False
-            n_need, biggest = 1, biggest[:1]
-            cap = usable_gb(biggest[0])
-    mx = max_ctx_est(qd["vram"], cap, kv, split)
-    if c and need_gb(qd["vram"], c, kv, split) > cap:
+                                 % (m["title"], q, need_gb(qd["vram"], c or 4096, kv), c or 4096, usable_gb(by_size[0])))
+    split = bool(kind)
+    biggest = by_size[:n * copies]
+    cap = min(usable_gb(x) for x in biggest)
+    env.update(layout_env(kind, n, copies))
+    elastic = vram.get("elastic")                           # what the context leaves goes to the experts: no estimate of the most
+    mx = max(c or 0, AUTO_CTX) if elastic else max_ctx_est(vram, cap, kv, n)
+    if c and not elastic and need_gb(vram, c, kv, n) > cap:
         raise ValueError("--ctx %d does not fit %s %s here (about %d fits by the estimate); leave --ctx out and Ruby "
                          "picks the most that fits" % (c, m["title"], q, mx))
     files = []
@@ -394,11 +423,14 @@ def plan_pull(man, key, cards, quant=None, ctx=None, vision=True, kv=None, mtp_h
     typ = m.get("type", "chat")
     mtp = m.get("mtp", 1) if typ == "chat" else 0
     head, head_note = None, None                    # a separate MTP head GGUF, next to the model (g9-server loads mtp-*.gguf)
-    if typ == "chat" and m.get("mtp_head"):
-        h = m["mtp_head"]
-        if not mtp_head:
-            head_note = ("not downloaded (--no-mtp-head): the model's built-in head is used (a head file already in the "
-                         "folder is still loaded; g9-server --mtp-file none turns it off)")
+    dflash = m.get("dflash")                        # Muse Glimmer: a DFlash-2 drafter instead (--dflash-file)
+    if typ == "chat" and (m.get("mtp_head") or dflash):
+        h = m.get("mtp_head") or dflash
+        if not mtp_head and dflash:
+            head_note = "not downloaded (--no-mtp-head): no DFlash-2 drafts"
+        elif not mtp_head:
+            head_note = ("not downloaded (--no-mtp-head): the model's built-in head, if it has one, is used (a head file already in "
+                         "the folder is still loaded; g9-server --mtp-file none turns it off)")
         elif h.get("placeholder"):
             head_note = "not downloadable yet (the manifest entry is a placeholder); the model's built-in head is used"
         else:
@@ -409,25 +441,38 @@ def plan_pull(man, key, cards, quant=None, ctx=None, vision=True, kv=None, mtp_h
             mtp = "auto"                            # g9-server picks the head's depth / gap (mtp-file branch)
     if mtp == 1 and switch("RUBY_MTP_AUTO"):         # as the image does: a head file's depth, else 1 (Qwen4: 2 + the controller)
         mtp = "auto"
-    est =need_gb(qd["vram"], c or min(AUTO_CTX, mx), kv, split)
+    est = need_gb(vram, c or min(AUTO_CTX, mx), kv, n)
+    # ruby serve (ruby_router.py) gives a model two cards at most: it gets the plan for two, the printed command the wide one
+    serve = plan_pull(man, key, by_size[:2], q, ctx, vision, None if kv == t.get("kv", "f16") else kv, mtp_head) if n * copies > 2 else None
     return {"key": key, "title": m["title"], "type": typ, "tier": tier, "machine_tier": tiers[0], "quant": q, "qd": qd,
             "why": t["why"] if q == t["quant"] else "your --quant %s" % q,
             "ctx": c, "max_ctx": mx, "kv": kv, "split": split, "cards": [x["index"] for x in biggest],
+            "kind": kind, "copies": copies, "env": env, "vram": vram, "serve": serve, "dflash": bool(dflash),
+            "speed": t.get("speed") if q == t["quant"] and t.get("speed") else qd.get("speed", "?"),
+            "speed_on": t.get("speed_on") if q == t["quant"] and t.get("speed") else qd.get("speed_on", "one MI50 32 GB"),
+            "host_ram_why": t.get("host_ram_why", "the per-layer embeddings"),
             "files": files, "mmproj": mm["name"] if mm else None, "slots": slots, "mtp": mtp,
             "mtp_head": head["name"] if head else None, "mtp_head_note": head_note,
-            "est_gb": est, "cap_gb": cap, "host_ram_gb": qd.get("host_ram_gb", m.get("host_ram_gb", 0)),
+            "est_gb": est, "cap_gb": cap, "host_ram_gb": t.get("host_ram_gb", qd.get("host_ram_gb", m.get("host_ram_gb", 0))),
             "arch": m.get("arch", "qwen"), "slots_max": m.get("slots_max", 1), "notes": m.get("notes", "")}
 
 
 def registry_entry(plan):
+    if plan.get("serve"):                           # more than two cards: ruby serve runs the plan for two (see plan_pull)
+        wide = registry_entry(dict(plan, serve=None))
+        e = registry_entry(plan["serve"])
+        e["wide"] = {k: wide[k] for k in ("ctx", "kv", "split", "env", "host_ram_gb") if k in wide}
+        return e
     first = [f for f in plan["files"] if f["name"] != plan["mmproj"] and not f.get("mtp_head")][0]
     e = {"title": plan["title"], "model": plan["key"], "type": plan["type"], "quant": plan["quant"], "arch": plan["arch"],
          "file": first["name"], "mmproj": plan["mmproj"], "ctx": plan["ctx"], "kv": plan["kv"],
-         "slots": plan["slots"], "mtp": plan["mtp"], "split": plan["split"], "vram": plan["qd"]["vram"],
+         "slots": plan["slots"], "mtp": plan["mtp"], "split": plan["split"], "vram": plan["vram"],
          "host_ram_gb": plan["host_ram_gb"], "source": "%s@%s" % (first["repo"], first["revision"][:12]),
          "files": [f["name"] for f in plan["files"]]}
+    if plan["env"] and plan["env"] != {"G9_SPLIT": "1,0"}:       # that one is what split means without an env
+        e["env"] = dict(plan["env"])
     if plan.get("mtp_head"):
-        e["mtp_head"] = plan["mtp_head"]
+        e["dflash" if plan["dflash"] else "mtp_head"] = plan["mtp_head"]
     if plan["type"] != "chat":                      # --ctx of an embedding / reranker model is its --embed-ctx
         e["embed_ctx"], e["ctx"] = plan["ctx"], None
         for k in ("mmproj", "kv", "slots", "mtp", "split", "mtp_head"):
@@ -450,6 +495,22 @@ EMBED_FLAG = {"embed": "--embed", "rerank": "--rerank"}
 KIND = {"embed": "embedding", "rerank": "rerank"}     # g9-server's /v1/models meta.kind
 
 
+def entry_env(e):
+    """the variables of a chat entry: its env, the KV cache type where a variable sets it, and the layer split over two
+    cards for a split entry whose env names no other split."""
+    env = dict(e.get("env", {}))
+    if e.get("arch") in KV_ENV and e.get("kv") in ("q8_0", "rotor4"):
+        env.setdefault(KV_ENV[e["arch"]], e["kv"])
+    if e.get("split") and not any(env.get(v) for v in list(SPLITS.values()) + ["G9_CARDS"]):
+        env["G9_SPLIT"] = "1,0"
+    return env
+
+
+def draft_args(e, path):
+    """the drafter files g9-server does not find by itself, path(name) as the server sees them."""
+    return [x for k, flag in (("dflash", "--dflash-file"), ("mtp_file", "--mtp-file")) if e.get(k) for x in (flag, path(e[k]))]
+
+
 def server_args(e, mdir, host="0.0.0.0", port=8080):
     """g9-server arguments and extra environment for a registry entry. An embedding or reranker model runs in
     g9-server's no-chat mode: `g9-server --embed EMB.gguf | --rerank RR.gguf [--embed-ctx N]` (no --alias, --mtp...)."""
@@ -462,16 +523,16 @@ def server_args(e, mdir, host="0.0.0.0", port=8080):
     a = [model_path(mdir, e["file"]), "--host", host, "--port", str(port), "--mtp", str(entry_mtp(e))]
     if e.get("ctx"):
         a += ["--ctx", str(e["ctx"])]
-    if e.get("kv") == "q8_0":
+    if e.get("kv") == "q8_0" and e.get("arch") not in KV_ENV:
         a += ["--kv", "q8_0"]
     if e.get("slots", 1) > 1:
         a += ["--slots", str(e["slots"])]
     if e.get("mmproj"):
         a += ["--mmproj", model_path(mdir, e["mmproj"])]
-    a += [str(x) for x in e.get("args", [])]
-    env = dict(e.get("env", {}))
-    if e.get("split"):
-        env.setdefault("G9_SPLIT", "1,0")
+    a += draft_args(e, lambda p: model_path(mdir, p)) + [str(x) for x in e.get("args", [])]
+    env = entry_env(e)
+    if e.get("split"):                              # ruby_router.py sets G9_SPLIT for a split entry unless it finds one here:
+        env.setdefault("G9_SPLIT", "")              # empty is "not set" to g9-server, so a row or tensor split stays the only one
     return a, env
 
 
@@ -491,12 +552,10 @@ def docker_command(e, name, mdir="/models", devs=None):
             return os.path.basename(p)
         return p                                    # elsewhere on the host: mount it yourself (printed as is)
 
-    env = dict(e.get("env", {}))
-    if e.get("split"):
-        env.setdefault("G9_SPLIT", "1,0")
+    env = entry_env(e)
     if devs:
         env.setdefault("HIP_VISIBLE_DEVICES", devs)
-    pin = any(str(env.get(k, "0")) not in ("0", "") for k in ("G9_KV_HOST", "G9_PLE_LOCK"))
+    pin = e.get("arch") == "nemochonk" or any(str(env.get(k, "0")) not in ("0", "") for k in ("G9_KV_HOST", "G9_PLE_LOCK"))
     s = DOCKER_RUN + ("  --ulimit memlock=-1 \\\n" if pin else "")
     s += "  -p 127.0.0.1:8080:8080 -v %s:/models" % host_dir
     if e.get("type", "chat") != "chat":
@@ -507,7 +566,7 @@ def docker_command(e, name, mdir="/models", devs=None):
     s += " -e MODEL=%s" % q(rel(e["file"]))
     if e.get("ctx"):
         s += " -e CTX=%d" % e["ctx"]
-    if e.get("kv") == "q8_0":
+    if e.get("kv") == "q8_0" and e.get("arch") not in KV_ENV:
         s += " -e KV=q8_0"
     s += " -e MTP=%s" % entry_mtp(e)               # printed even when auto (the image default), as in 2.1.2
     if e.get("slots", 1) > 1:
@@ -516,8 +575,9 @@ def docker_command(e, name, mdir="/models", devs=None):
         s += " \\\n  -e MMPROJ=%s" % q(rel(e["mmproj"]))
     if env:
         s += " \\\n " + "".join(" -e %s=%s" % (k, q(str(v))) for k, v in env.items())
-    if e.get("args"):
-        s += " -e ARGS=%s" % q(" ".join(str(x) for x in e["args"]))
+    args = draft_args(e, lambda p: rel(p) if os.path.isabs(rel(p)) else "/models/" + rel(p)) + [str(x) for x in e.get("args", [])]
+    if args:
+        s += " -e ARGS=%s" % q(" ".join(args))
     s += " -e ALIAS=%s %s" % (q(name), IMAGE)
     return s
 
@@ -537,7 +597,7 @@ def docker_command_212(e, name):
     if e.get("mmproj"):
         s += " \\\n  -e MMPROJ=%s" % e["mmproj"]
     if e.get("split"):
-        s += " -e G9_SPLIT=1,0"
+        s += "".join(" -e %s=%s" % (k, shlex.quote(v)) for k, v in entry_env(e).items())
     s += " -e ALIAS=%s %s" % (name, IMAGE)
     return s
 
@@ -672,7 +732,8 @@ def print_cards(cards):
     if not cards:
         print("GPUs: none found")
         return
-    print("GPUs: %d gfx906 card%s: %s" % (len(cards), "s" if len(cards) > 1 else "", ", ".join(
+    known = {"gfx900" if c["device"] in GFX900_IDS else "gfx906" for c in cards if c.get("device") in GFX906_IDS}
+    print("GPUs: %d %scard%s: %s" % (len(cards), known.pop() + " " if len(known) == 1 else "", "s" if len(cards) > 1 else "", ", ".join(
         "card %d %s" % (c["index"], c["label"]) for c in cards)))
 
 
@@ -680,17 +741,21 @@ def print_plan(p, mdir, reg):
     print("Model: %s %s (picked for %s GB cards; this machine: %s)" % (
         p["title"], p["quant"], p["tier"].replace("x", " x "), p["machine_tier"].replace("x", " x ")))
     print("  why: " + p["why"])
-    print("  speed on one MI50 32 GB: " + p["qd"].get("speed", "?"))
+    print("  speed on %s: %s" % (p["speed_on"], p["speed"]))
     if p["type"] != "chat":
         print("  type: %s model (g9-server --%s; /v1/%s)" % (KIND[p["type"]], p["type"], "embeddings" if p["type"] == "embed" else "rerank"))
         print("  layout: one card (card %d); small, so ruby serve keeps it beside a chat model" % p["cards"][0])
         print("  context: %s tokens a text (--embed-ctx; capped at the model's training context)" % (p["ctx"] or 8192))
     elif p["split"]:
-        print("  layout: layer split across cards %s (G9_SPLIT=1,0, K picked by the fit check)" % ",".join(map(str, p["cards"])))
+        print("  layout: %s%s split across cards %s (%s%s)" % (
+            "%d copies, each a " % p["copies"] if p["copies"] > 1 else "", p["kind"], ",".join(map(str, p["cards"])),
+            " ".join("%s=%s" % kv for kv in p["env"].items()), ", cut picked by the fit check" if p["kind"] == "layer" else ""))
     else:
         print("  layout: one card (card %d)" % p["cards"][0])
     if p["type"] != "chat":
         pass
+    elif p["ctx"] and p["vram"].get("elastic"):
+        print("  context: %d tokens (%s KV cache); the experts take the VRAM it leaves" % (p["ctx"], p["kv"]))
     elif p["ctx"]:
         print("  context: %d tokens (%s KV cache; estimate: about %.1f GB of %.1f GB a card, about %dK fits)" % (
             p["ctx"], p["kv"], p["est_gb"], p["cap_gb"], p["max_ctx"] // 1024))
@@ -698,17 +763,18 @@ def print_plan(p, mdir, reg):
         print("  context: up to %d tokens, lowered by the fit check to what fits (%s KV cache; estimate: about %dK)" % (
             AUTO_CTX, p["kv"], min(AUTO_CTX, p["max_ctx"]) // 1024))
     if p["type"] == "chat":
-        print("  slots: 1 (%s)" % ("SLOTS=2..%d decodes that many requests together; they split the context" % p["slots_max"]
+        print("  slots: 1%s (%s)" % (" a copy" if p["copies"] > 1 else "", "SLOTS=2..%d decodes that many requests together; they split the context" % p["slots_max"]
                                    if p["slots_max"] > 1 else "this model decodes one request at a time"))
-        print("  MTP: %s" % (("auto (lossless speculative decoding; g9-server sets depth and gap for the head file)" if p.get("mtp_head")
+        print("  drafts: DFlash-2 and copies from the context (lossless)" if p["dflash"] and p.get("mtp_head") else
+              "  drafts: copies from the context (lossless)" if p["dflash"] else "  MTP: %s" % (("auto (lossless speculative decoding; g9-server sets depth and gap for the head file)" if p.get("mtp_head")
                               else "auto (lossless speculative decoding at g9-server's depth for this model)")
                              if p["mtp"] == "auto" else "depth 1 (lossless speculative decoding)" if p["mtp"] else "off (no MTP head)"))
         if p.get("mtp_head_note"):
-            print("  MTP head file: %s%s" % (p["mtp_head"] + ": " if p.get("mtp_head") else "", p["mtp_head_note"]))
+            print("  %s file: %s%s" % ("drafter" if p["dflash"] else "MTP head", p["mtp_head"] + ": " if p.get("mtp_head") else "", p["mtp_head_note"]))
     if p["host_ram_gb"]:
         ram = mem_total_gb()
-        print("  system RAM: about %d GB for the per-layer embeddings%s" % (
-            p["host_ram_gb"], "" if not ram or ram >= p["host_ram_gb"] + 4 else
+        print("  system RAM: about %d GB for %s%s" % (
+            p["host_ram_gb"], p["host_ram_why"], "" if not ram or ram >= p["host_ram_gb"] + 4 else
             "  WARNING: this machine has %.0f GB" % ram))
     print("Files in %s:" % mdir)
     todo = 0
@@ -721,7 +787,7 @@ def print_plan(p, mdir, reg):
             todo += f["size"] - n
         print("  %-48s %9s  %s%s" % (f["name"], human(f["size"]), say,
                                     "  [system RAM]" if f.get("host") else "  [vision]" if f["name"] == p["mmproj"] else
-                                    "  [MTP head]" if f.get("mtp_head") else ""))
+                                    ("  [drafter]" if p["dflash"] else "  [MTP head]") if f.get("mtp_head") else ""))
     return todo
 
 
@@ -740,6 +806,9 @@ def print_command(e, name, mdir, cards=None, idx=None):
     """the Docker and native commands. cards / idx: the cards found and the plan's picks, to name the card when it isn't
     device 0. RUBY_DOCKER_CMD=0: 2.1.2's (native on 0.0.0.0 with no key, no card picked)."""
     fixed = switch("RUBY_DOCKER_CMD")
+    wide = e.get("wide")
+    if wide:
+        e = dict(e, **wide)
     a, env = server_args(e, mdir, host="127.0.0.1" if fixed else "0.0.0.0")
     if fixed and cards and idx:
         d = devices_env(cards, idx, "hip")
@@ -749,19 +818,22 @@ def print_command(e, name, mdir, cards=None, idx=None):
     print("  " + (docker_command(e, name, mdir, devices_env(cards, idx) if cards and idx else None) if fixed
                   else docker_command_212(e, name)).replace("\n", "\n  "))
     print("Server (native build%s):" % (", this machine only: add --host 0.0.0.0 --api-key KEY for others" if fixed else ""))
-    print("  " + " ".join(["%s=%s" % kv for kv in env.items()] + ["g9-server"] + a +
+    print("  " + " ".join(["%s=%s" % (k, shlex.quote(str(v))) for k, v in env.items() if v != ""] + ["g9-server"] + a +
                           (["--alias", name] if e.get("type", "chat") == "chat" else [])))
     if e.get("type", "chat") != "chat":
         print("  (or beside a chat model: g9-server CHAT.gguf ... %s %s)" % (EMBED_FLAG[e["type"]], model_path(mdir, e["file"])))
     print("Several models on one endpoint: ruby serve (serves every model in %s)" % "ruby-models.json")
+    if wide:
+        print("  (ruby serve gives a model two cards at most, so it runs this one on two; the commands above use them all)")
 
 
 def skip_head(e, f, why):
     """the separate MTP head could not be fetched: record the model without it (its built-in head is used; ruby pull
     again fetches the head later)."""
-    print("ruby: warning: the MTP head %s was not downloaded (%s); the model's built-in head is used. Run the same "
-          "ruby pull again later to add it (--no-mtp-head silences this)." % (f["name"], why), file=sys.stderr)
+    print("ruby: warning: the MTP head or drafter %s was not downloaded (%s); the model runs with its built-in head, if it has "
+          "one. Run the same ruby pull again later to add it (--no-mtp-head silences this)." % (f["name"], why), file=sys.stderr)
     e.pop("mtp_head", None)
+    e.pop("dflash", None)
     e["files"] = [x for x in e["files"] if os.path.basename(x) != f["name"]]
 
 
@@ -801,7 +873,7 @@ def cmd_pull(args):
             print("Download: %s" % human(todo))
     e = registry_entry(p)
     if os.path.dirname(rpath) != mdir:          # a registry elsewhere: record where the files are
-        for k in ("file", "mmproj", "mtp_head"):
+        for k in ("file", "mmproj", "mtp_head", "dflash"):
             if e.get(k):
                 e[k] = os.path.join(mdir, e[k])
         e["files"] = [os.path.join(mdir, f) for f in e["files"]]
@@ -886,7 +958,7 @@ def cmd_list(args):
     other = []
     if os.path.isdir(mdir):
         for f in sorted(os.listdir(mdir)):
-            if f.endswith(".gguf") and f not in used and not f.startswith(("mmproj", "mtp-")) and "-00002-of-" not in f:
+            if f.endswith(".gguf") and f not in used and not f.startswith(("mmproj", "mtp-", "dflash-")) and "-00002-of-" not in f:
                 other.append(f)
     if other:
         print("\nOther GGUF files (ruby add NAME FILE to serve one):")
@@ -934,15 +1006,51 @@ def cmd_add(args):
         print("Recorded %r (%s model %s) in %s" % (args.name, KIND[typ], args.file, rpath))
         print_command(e, args.name, mdir)
         return 0
-    arch = arch or ("inkling" if "inkling" in title.lower() else "qwen4" if "qwen4" in title.lower() else "qwen")
+    arch = arch or next((x for x in ("inkling", "glimmer", "nemochonk", "qwen4") if x in title.lower()), "qwen")
+    kv = args.kv or ("rotor4" if arch == "nemochonk" else "f16")
+    if kv == "rotor4" and arch not in KV_ENV:
+        die("--kv rotor4 is for glimmer and nemochonk")
+    if args.draft and not os.path.isfile(model_path(mdir, args.draft)):
+        die("%s not found" % model_path(mdir, args.draft))
+    split, env, wide = args.split, {}, None
+    n = args.cards or (2 if args.split and arch in KV_ENV else 0)
+    if not n and arch in KV_ENV:                     # these two are made for a split: over the cards here, or two when there are none to see
+        found = [card_class(c["vram"]) for c in detect_cards(args.vram)]
+        have = sum(x > 0 for x in found) or 2
+        n = 1 if arch == "glimmer" and 32 in found else max(x for x in (1, 2, 4, 8) if x <= have)
+    if n > 1:
+        if n not in LAYOUTS.get(arch, {}):
+            die("--cards %d: %s runs on %s" % (n, arch, "one card" if arch not in LAYOUTS else "1, " + ", ".join(map(str, LAYOUTS[arch])) + " cards"))
+        kind, per, copies, more = LAYOUTS[arch][n]
+        split, env = True, dict(more, **layout_env(kind, per, copies))
+        if n > 2:                                    # as registry_entry: ruby serve gets the layout for two cards
+            wide = {"env": env}
+            kind, per, copies, more = LAYOUTS[arch][2]
+            env = dict(more, **layout_env(kind, per, copies))
     if vram is None:
         vram = generic_vram(os.path.getsize(p), arch)
+    elif arch == "nemochonk":                        # the manifest's number is all of its experts in VRAM
+        vram = generic_vram(0, arch)
+    if arch == "nemochonk" and not split:
+        vram["weights_gb"] /= 2
+    if env.get("G9_RSPLIT") and arch == "qwen4":     # the two-card row split with the KV cache in system RAM
+        vram = dict(vram, weights_gb=vram["weights_gb"] + 1.0, buffers_gb=3.6, kv_kib=1.6)
+    if env == {"G9_SPLIT": "1,0"}:
+        env = {}
     e = {"title": title, "quant": quant, "arch": arch, "file": args.file, "mmproj": args.mmproj, "ctx": args.ctx,
-         "kv": args.kv or "f16", "slots": args.slots,
+         "kv": kv, "slots": args.slots,
          "mtp": args.mtp if args.mtp is not None else (0 if arch == "inkling" else "auto" if switch("RUBY_MTP_AUTO") else 1),
-         "split": args.split, "vram": vram, "files": [args.file] + ([args.mmproj] if args.mmproj else []), "source": "added"}
-    if args.env:
-        e["env"] = dict(x.split("=", 1) for x in args.env)
+         "split": split, "vram": vram, "files": [args.file] + [x for x in (args.mmproj, args.draft) if x], "source": "added"}
+    if args.draft:
+        e["dflash" if arch == "glimmer" else "mtp_file"] = args.draft
+    more = dict(x.split("=", 1) for x in args.env or [])
+    if any(v in more for v in SPLITS.values()):      # a split of the user's own replaces the default one
+        env, wide = {k: v for k, v in env.items() if k not in SPLITS.values()}, None
+    env.update(more)
+    if env:
+        e["env"] = env
+    if wide:
+        e["wide"] = {"env": dict(wide["env"], **more)}
     reg["models"][args.name] = e
     save_registry(rpath, reg)
     print("Recorded %r (%s) in %s%s" % (args.name, args.file, rpath, " (VRAM need estimated from the file size)" if vram.get("estimate") else ""))
@@ -980,10 +1088,10 @@ def main(argv=None):
     p.add_argument("--dry-run", "-n", action="store_true", help="show the plan; download and write nothing")
     p.add_argument("--quant", help="a tested quant instead of the pick (e.g. UD-IQ3_XXS)")
     p.add_argument("--ctx", type=int, help="context instead of the pick")
-    p.add_argument("--kv", choices=["f16", "q8_0"], help="KV cache type instead of the pick")
+    p.add_argument("--kv", choices=["f16", "q8_0", "rotor4"], help="KV cache type instead of the pick (rotor4: glimmer, nemochonk)")
     p.add_argument("--name", help="name to serve it under (default: the model's short name)")
     p.add_argument("--no-vision", action="store_true", help="skip the vision projector")
-    p.add_argument("--no-mtp-head", action="store_true", help="do not download the separate MTP head file (the built-in head is used)")
+    p.add_argument("--no-mtp-head", action="store_true", help="do not download the separate MTP head or DFlash-2 drafter file")
     p.add_argument("--offline", action="store_true", help="never download; use files already in the folder")
     p.add_argument("--no-verify", action="store_true", help="trust files already there by size (skip sha256)")
     p.add_argument("--force", action="store_true", help="replace files that are there but differ")
@@ -995,11 +1103,14 @@ def main(argv=None):
     p.add_argument("file", help="GGUF in the models folder (or a full path)")
     p.add_argument("--mmproj")
     p.add_argument("--ctx", type=int)
-    p.add_argument("--kv", choices=["f16", "q8_0"])
+    p.add_argument("--kv", choices=["f16", "q8_0", "rotor4"], help="rotor4: glimmer and nemochonk (nemochonk's default)")
     p.add_argument("--slots", type=int, default=1)
     p.add_argument("--mtp", type=int)
-    p.add_argument("--split", action="store_true", help="layer split across two cards")
-    p.add_argument("--arch", choices=["qwen", "qwen4", "inkling", "qwen3"])
+    p.add_argument("--split", action="store_true", help="split across two cards: layers (qwen, qwen4), tensors (glimmer) or rows (nemochonk)")
+    p.add_argument("--cards", type=int, choices=[1, 2, 3, 4, 8], help="the tested layout for this many cards (qwen4 on 2: row split, KV cache in "
+                   "system RAM). glimmer and nemochonk: set by the cards found when left out")
+    p.add_argument("--draft", help="a drafter in the models folder: glimmer's dflash-*.gguf, or an MTP head file (one next to the model is found without this)")
+    p.add_argument("--arch", choices=["qwen", "qwen4", "inkling", "qwen3", "glimmer", "nemochonk"])
     p.add_argument("--type", choices=["chat", "embed", "rerank"], help="embed / rerank: an embedding or reranker model (Qwen3-Embedding, Qwen3-Reranker)")
     p.add_argument("--embed-ctx", type=int, help="embed / rerank: most tokens a text (g9-server --embed-ctx; default 8192)")
     p.add_argument("--env", action="append", help="K=V for this model's g9-server (repeatable)")

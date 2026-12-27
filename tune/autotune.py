@@ -12,13 +12,15 @@ nothing is exported.
 
 What a candidate must pass, however fast it is:
   text      the greedy reply is byte for byte the starting settings' (every timed run of it, not one sample)
-  check-n   g9-gen --check-n: 0 columns differ, over at least one column (not NemoChonk: g9-gen has no --check-n there)
-  hash      G9_LOGIT_HASH=1: the same hash of all decode logits (only when the binary has that switch)
+  check-n   g9-gen --check-n: 0 columns differ, over at least one column (not run for NemoChonk: its reply alone is compared)
+  hash      G9_LOGIT_HASH=1: the same hash of all decode logits (Qwen and Glimmer, only when the binary prints it)
 check-n and the hash look at decode and draft checks, not at the batched prompt pass: a switch of the prompt kernels is held
 by the reply alone. Before making one a default, also run g9-gen --check-pf and the KLD gate.
 
 Switches the binary does not hold are skipped, not timed: an unknown G9_* variable does nothing, and timing it measures noise.
 So are those of a one-card path when the model runs on two cards. --list-knobs shows what would be tried.
+
+NemoChonk runs with --mtp auto: g9-gen finds the MTP file (mtp-NemoChonk-*.gguf) next to the model, so keep it there, not --draft.
 
 Safety. Before each run every card must be below --start-edge, and one that has reached --cool-hbm or --cool-junction first
 cools HYSTERESIS degrees below them. During a run the sensors are read twice a second; at a --max-* limit the run is killed
@@ -89,9 +91,14 @@ class Knob:
         self.options = [v if isinstance(v, dict) else {name: str(v)} for v in values]
 
 
+# printed by the g9-gen whose Glimmer --check-n covers every width and has the logit hash: older ones hold G9_LOGIT_HASH for Qwen only
+GLIMMER_HASH = "check-n: positions %d .. %d, %d passes\n"
+
 P2P = [Knob("G9_RS_P2P", 1, 0), Knob("G9_RS_P2P_LONG", 0, on="pp"), Knob("G9_TS_G", 128, 512)]
 EXP = ("G9_EXP_CACHE", "G9_EXP_CACHE_PCT", "G9_EXP_CACHE_GB")
 
+# incoming: switches this tree does not read yet (their kernels land on other branches). Tried once the binary holds them, both ways,
+# since which way is the default is theirs to say.
 TARGETS = {
     "qwen4": dict(
         split={"G9_RSPLIT": "0,1", "G9_KV_HOST": "1"}, draft="--mtp-file", flags={"--mtp": "auto"}, check_n=True,
@@ -116,13 +123,15 @@ TARGETS = {
             Knob("G9_GL_DFL_ADAPT", 0, on="gen", draft=True), Knob("--dflash-n-max", 11, 7, 5, on="gen", draft=True),
             Knob("G9_DFL_GRAPH", 0, on="gen", draft=True), Knob("G9_GL_GRAPH", 0, on="gen"), Knob("G9_GL_ATTN_V2", 0, on="gen"),
             Knob("G9_GL_W4_DB", 0, on="gen"), Knob("G9_GL_W4_P2", 48, 128, on="gen"), Knob("G9_GL_PF_PAD", 0, on="pp"),
-        ]),
+        ],
+        incoming=[Knob("G9_DFL_COMPACT_HEAD", 1, 0, on="gen", draft=True)]),
     "nemochonk": dict(
-        split={"G9_RSPLIT": "0,1"}, draft=None, flags={}, check_n=False,
+        split={"G9_RSPLIT": "0,1"}, draft=None, flags={"--mtp": "auto"}, check_n=False,
         knobs=[
             Knob("G9_NEMO_UB", 64, 256, 512, on="pp"), Knob("G9_EXP_PROMOTE", 4, 8, 32, 64), Knob("G9_EXP_MAX_SWAPS", 4, 8, 32),
-            Knob("G9_NEMO_MV9", 0), Knob("G9_GRAPH", 0),
-        ]),
+            Knob("--mtp", 1, 2, 4, on="gen"), Knob("G9_NEMO_COMM", 1), Knob("G9_NEMO_MV9", 0), Knob("G9_GRAPH", 0),
+        ],
+        incoming=[Knob("G9_NEMO_TOPK_RADIX", 1, 0), Knob("G9_NEMO_STAGE_GTT", 1, 0)]),
     "qwen27b": dict(
         split={"G9_TSPLIT": "0,1"}, draft="--mtp-file", flags={"--mtp": "auto"}, check_n=True,
         knobs=P2P + [Knob("G9_PF_FA2", 1, on="pp"), Knob("G9_27B_GRAPH", 1, on="gen"), Knob("--mtp", 1, 2, 3, 4, on="gen"),
@@ -131,6 +140,10 @@ TARGETS = {
 # never on together: a long rewrite stalled the GPU with both (upstream CHANGELOG 2.2.2, cause unknown)
 EXCLUSIVE = [{"G9_R5_ROUTER", "G9_R6_HC"}]
 PROFILES = {"decode": ("gen",), "prefill": ("pp",), "mixed": ("gen", "pp")}
+
+
+def all_knobs(target):
+    return TARGETS[target]["knobs"] + TARGETS[target].get("incoming", [])
 
 
 def label(settings):
@@ -147,10 +160,10 @@ def plan_knobs(target, base, present, only=None, profile="mixed", draft=True):
     """-> (knobs to try, [(name, why not)]). present: the names in the binary, or None (dry run: taken to hold all)."""
     two = any(base.get(k) for k in ("G9_RSPLIT", "G9_SPLIT", "G9_TSPLIT"))
     use, skip = [], []
-    names = {k.name for k in TARGETS[target]["knobs"]}
+    names = {k.name for k in all_knobs(target)}
     if only and set(only) - names:
         raise UsageError("no such knob for %s: %s" % (target, ", ".join(sorted(set(only) - names))))
-    for k in TARGETS[target]["knobs"]:
+    for k in all_knobs(target):
         if only and k.name not in only:
             continue
         env = [n for o in k.options for n in o if not n.startswith("--")]
@@ -454,8 +467,6 @@ class MockRunner:
         bad = bool(on & self.wrong)
         if "--check-n" in cmd:
             cols = 24
-            if self.target == "glimmer":
-                return Run(2 if bad else 0, "", "check-n: %d of %d columns differ\n" % (3 * bad, cols))
             h = "decode logits: %d rows, hash %016x\n" % (cols, 0xabc + bad) if env.get("G9_LOGIT_HASH") else ""
             return Run(3 * bad, h + "check-n: %d of %d columns differ from decode() (max |diff| 0) -> %s\n" % (
                 3 * bad, cols, "FAIL" if bad else "PASS"), "")
@@ -818,7 +829,8 @@ def summary(t):
     out += [outcome(t), "", "- Status: %s; %d runs in %.0f min" % (t.status, t.n_runs, (t.clock.time() - t.t0) / 60),
             "- Starting settings: `%s`" % label(c.base), "- Best found: `%s`" % label(t.best), "- Parity checks of a winner: %s" % checks]
     if not TARGETS[c.target]["check_n"]:
-        out.append("- g9-gen has no `--check-n` for this model, so parity rests on the reply text alone, which is a weaker check")
+        out.append("- `--check-n` was not run for this model, so parity rests on the reply text alone, which is a weaker check: run "
+                   "g9-gen --check-n with the best settings before keeping them")
     out += ["", "| Candidate | Change | Result | Gain (95 % bounds, one-sided) | Quads | Why |", "| :--- | :--- | :--- | ---: | ---: | :--- |"]
     for r in t.trials:
         diff = {k: v for k, v in r["cand"].items() if r["base"].get(k) != v}
@@ -857,7 +869,7 @@ def parse_args(argv):
     p.add_argument("--profile", choices=sorted(PROFILES), default="decode", help="what to make faster (default decode)")
     p.add_argument("--binary", default=os.path.join(ROOT, "build", "bin", "g9-gen"), help="g9-gen (default build/bin/g9-gen)")
     p.add_argument("--gguf", help="the model file")
-    p.add_argument("--draft", help="MTP head (qwen4, qwen27b) or DFlash-2 drafter (glimmer)")
+    p.add_argument("--draft", help="MTP head (qwen4, qwen27b) or DFlash-2 drafter (glimmer); nemochonk: found next to the model")
     p.add_argument("--cards", type=int, choices=(1, 2), default=2)
     p.add_argument("--set", action="append", default=[], metavar="NAME=VALUE", help="a G9_* variable fixed for every run")
     p.add_argument("--knobs", help="only these, comma separated")
@@ -918,8 +930,8 @@ def main(argv=None):
         for f in [] if a.dry_run else [a.binary, a.prompt] + [x for x in (a.gguf, a.draft) if x]:
             if not os.path.isfile(f):
                 raise UsageError("no file %s" % f)
-        env_names = {n for k in T["knobs"] for o in k.options for n in o if not n.startswith("--")}
-        present = None if a.dry_run else binary_has(a.binary, env_names | {"G9_LOGIT_HASH"})
+        env_names = {n for k in all_knobs(a.model) for o in k.options for n in o if not n.startswith("--")}
+        present = None if a.dry_run else binary_has(a.binary, env_names | {"G9_LOGIT_HASH", GLIMMER_HASH})
         if present is not None and not present & env_names:
             raise UsageError("%s holds none of the G9_* names: give g9-gen itself, not a script around it (see --launcher)" % a.binary)
         knobs, skipped = plan_knobs(a.model, base, present, a.knobs.split(",") if a.knobs else None,
@@ -953,7 +965,7 @@ def main(argv=None):
             target=a.model, profile=a.profile, base=base, prompt=a.prompt, n=a.n, ctx=a.ctx, pp=a.pp, timeout=a.timeout, ident=ident,
             cmd=[a.binary, a.gguf or "MODEL.gguf"] + ([T["draft"], a.draft] if a.draft else []), budget_s=a.budget_min * 60,
             min_gain=a.min_gain / 100, min_quads=a.min_quads, max_quads=a.max_quads, dry=a.dry_run,
-            has_hash=T["check_n"] and a.model != "glimmer" and (a.dry_run or "G9_LOGIT_HASH" in present))
+            has_hash=T["check_n"] and (a.dry_run or (GLIMMER_HASH if a.model == "glimmer" else "G9_LOGIT_HASH") in present))
     except TuneError as e:
         say(str(e))
         return e.code

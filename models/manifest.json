@@ -1,10 +1,13 @@
 {
   "_comment": [
     "Ruby's supported models for `ruby pull`: where each file is, its size and sha256, and which quant to pick for",
-    "each GPU tier (1x16, 1x32, 2x16, 2x32 GB cards). Sizes and sha256 are Hugging Face's LFS metadata at the pinned",
+    "each GPU tier (1x16, 1x32, 2x16, 2x32, 3x16, 4x16, 8x16 GB cards). Sizes and sha256 are Hugging Face's LFS metadata at the pinned",
     "revision. vram: what Ruby's fit check reported loading the quant (weights_gb, buffers_gb) and its KV cache in KiB",
     "a token with MTP on and an f16 cache (kv_kib); the router plans with these. Tiers are tried biggest first.",
-    "host_ram_gb: system RAM the model needs besides the GPU (Qwen4's per-layer embeddings).",
+    "host_ram_gb: system RAM the model needs besides the GPU (Qwen4's per-layer embeddings), host_ram_why: what for.",
+    "A tier's split: true / layer (G9_SPLIT), row (G9_RSPLIT) or tensor (G9_TSPLIT), over cards (2) cards a copy, in replicas (1) copies",
+    "(G9_CARDS). env: more settings of that tier. add_weights_gb, buffers_gb, kv_kib: what that layout changes in the quant's vram.",
+    "elastic: the model fills the VRAM its context leaves (NemoChonk's experts; the rest of them stay in system RAM).",
     "type: chat, or embed / rerank (g9-server --embed / --rerank: /v1/embeddings, /v1/rerank). Their vram numbers are estimates from the file size."
   ],
   "version": 1,
@@ -59,10 +62,22 @@
                  "why": "the headline quant fits one 32 GB card with a 131072-token context, so it runs on one card (no split: a split is slower) and the other card stays free for a second model"},
         "1x32": {"quant": "UD-Q4_K_XL", "ctx": 131072,
                  "why": "the headline quant (fastest of the seven tested) fits one 32 GB card with a 131072-token context"},
-        "2x16": {"quant": "UD-Q4_K_XL", "split": true, "ctx": 65536,
-                 "why": "no Qwen4 quant fits one 16 GB card, so the layers are split across both cards (G9_SPLIT, K chosen by the fit check); the headline quant then fits with a 65536-token context (the gate's 16 GB split check)"},
+        "8x16": {"quant": "UD-Q4_K_XL", "split": "row", "cards": 2, "replicas": 4, "env": {"G9_KV_HOST": "1"}, "ctx": 196608,
+                 "add_weights_gb": 1.0, "buffers_gb": 3.6, "kv_kib": 1.6, "host_ram_gb": 30, "host_ram_why": "the per-layer embeddings and each copy's KV cache",
+                 "speed": "204 to 230 tok/s on code with MTP, each copy", "speed_on": "two MI25 16 GB",
+                 "why": "four copies behind one endpoint, each the two-card plan (row split, KV cache in system RAM): four requests at once at full speed (not measured on this many cards yet)"},
+        "4x16": {"quant": "UD-Q4_K_XL", "split": "row", "cards": 2, "replicas": 2, "env": {"G9_KV_HOST": "1"}, "ctx": 196608,
+                 "add_weights_gb": 1.0, "buffers_gb": 3.6, "kv_kib": 1.6, "host_ram_gb": 21, "host_ram_why": "the per-layer embeddings and each copy's KV cache",
+                 "speed": "204 to 230 tok/s on code with MTP, each copy", "speed_on": "two MI25 16 GB",
+                 "why": "two copies behind one endpoint, each the two-card plan (row split, KV cache in system RAM): two requests at once at full speed (not measured on this many cards yet)"},
+        "3x16": {"quant": "UD-Q4_K_XL", "split": "layer", "cards": 3, "ctx": 196608,
+                 "why": "three cards need the layer split (the row split takes 2, 4 or 8); the KV cache then fits in VRAM. Not measured on three cards yet: compare with the two-card row split (G9_RSPLIT=0,1 G9_KV_HOST=1)"},
+        "2x16": {"quant": "UD-Q4_K_XL", "split": "row", "env": {"G9_KV_HOST": "1"}, "ctx": 196608,
+                 "add_weights_gb": 1.0, "buffers_gb": 3.6, "kv_kib": 1.6, "host_ram_gb": 17, "host_ram_why": "the per-layer embeddings and the KV cache",
+                 "speed": "204 to 230 tok/s on code with MTP", "speed_on": "two MI25 16 GB",
+                 "why": "no Qwen4 quant fits one 16 GB card; with the row split both cards work on every token, and the KV cache in system RAM (G9_KV_HOST) leaves room for a 196608-token context"},
         "1x16": {"quant": null,
-                 "why": "no Qwen4 quant fits one 16 GB card (UD-IQ2_M needs about 18 GB); two 16 GB cards run UD-Q4_K_XL split, or use Qwen3.8-27B (ruby pull qwen3.8-27b)"}
+                 "why": "no Qwen4 quant fits one 16 GB card (UD-IQ2_M needs about 18 GB); two 16 GB cards run UD-Q4_K_XL with the row split, or use Qwen3.8-27B (ruby pull qwen3.8-27b)"}
       }
     },
     "qwen3.8-27b": {
@@ -119,6 +134,75 @@
                  "why": "UD-Q4_K_XL (17.6 GB) does not fit a 16 GB card and Inkling has no layer split yet, so the GSQ-RCO IQ3_S file (11.4 GB, quality close to UD-Q4_K_XL) on one card"},
         "1x16": {"quant": "GSQ-RCO-IQ3_S",
                  "why": "UD-Q4_K_XL (17.6 GB) does not fit a 16 GB card; the GSQ-RCO IQ3_S file (11.4 GB, quality close to UD-Q4_K_XL) does"}
+      }
+    },
+    "glimmer": {
+      "title": "Muse Glimmer 1.5 30B",
+      "type": "chat",
+      "aliases": ["muse-glimmer", "muse-glimmer-1.5", "muse-glimmer-1.5-30b", "glimmer-1.5"],
+      "repo": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+      "revision": "3fd47b689ebdc2e160b537717cae869a85e1811a",
+      "arch": "glimmer",
+      "slots_max": 8,
+      "notes": "Text and images; the DFlash-2 drafter is a file of its own.",
+      "mmproj": {"path": "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf", "size": 3852786720,
+                 "sha256": "96ae317bb6741636efe642451abe709c223b6d435977b0ba3134e0483ad2f057"},
+      "dflash": {"path": "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf", "size": 1883987232,
+                 "sha256": "06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9",
+                 "why": "DFlash-2 drafts, checked by the model (lossless)"},
+      "quants": {
+        "UD-Q4_K_XL": {"speed": "104.7 tok/s on code, 70.1 in chat, with DFlash-2", "speed_on": "two MI25 16 GB",
+          "vram": {"weights_gb": 14.9, "buffers_gb": 5.0, "kv_kib": 13},
+          "files": [{"path": "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf", "size": 15686273120, "sha256": "638bff03d01a73b9a6efb869f8044e629f42664e947d1fc41956cdc192d584fa"}]}
+      },
+      "tiers": {
+        "8x16": {"quant": "UD-Q4_K_XL", "split": "tensor", "cards": 2, "replicas": 4, "ctx": 196608,
+                 "why": "four copies behind one endpoint, each the two-card plan (not measured on this many cards yet)"},
+        "4x16": {"quant": "UD-Q4_K_XL", "split": "tensor", "cards": 2, "replicas": 2, "ctx": 196608,
+                 "why": "two copies behind one endpoint, each the two-card plan (not measured on this many cards yet); one copy over all four, for the longest contexts: G9_TSPLIT=0,1,2,3"},
+        "2x32": {"quant": "UD-Q4_K_XL", "ctx": 196608,
+                 "why": "fits one 32 GB card, so the other card stays free for a second model (not measured on one card; G9_TSPLIT=0,1 uses both)"},
+        "1x32": {"quant": "UD-Q4_K_XL", "ctx": 196608,
+                 "why": "fits one 32 GB card with a 196608-token context (not measured on one card)"},
+        "2x16": {"quant": "UD-Q4_K_XL", "split": "tensor", "ctx": 196608,
+                 "why": "the tensor split puts half of every layer on each card, with room for the DFlash-2 drafter, the vision tower and a 196608-token context"},
+        "1x16": {"quant": null,
+                 "why": "UD-Q4_K_XL needs about 20 GB; two 16 GB cards run it with the tensor split"}
+      }
+    },
+    "nemochonk": {
+      "title": "NemoChonk-Nano-95B",
+      "type": "chat",
+      "aliases": ["nemochonk-nano", "nemochonk-nano-95b", "nemochonk-nano-95b-a7b-preview"],
+      "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+      "revision": "230bd63684ec5070de38c6feecec8ce2767de429",
+      "arch": "nemochonk",
+      "slots_max": 1,
+      "notes": "Text only in Ruby; one request at a time.",
+      "mtp_head": {"path": "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf", "size": 3530492736,
+                   "sha256": "634a6f417421b99bc16e02e1844e55b352406de3adbbd84e4df6fbb536ba69ce",
+                   "why": "the model's MTP block (blk.40); g9-server loads it from the model's folder (--mtp auto: depth 3)"},
+      "quants": {
+        "UD-Q4_K_XL": {"speed": "80 to 115 tok/s on code with MTP and lookup", "speed_on": "two MI25 16 GB",
+          "vram": {"weights_gb": 53.4, "buffers_gb": 3.0, "kv_kib": 0, "elastic": true, "estimate": true},
+          "files": [
+            {"path": "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf", "size": 49524185280, "sha256": "acaa1922b5c5ec587179a7781ae1d144a985b7929406e9a21c4d59dc0a594c8d"},
+            {"path": "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf", "size": 3858659584, "sha256": "c874ab8b2eac25887ac94889ef1bf966f91945e35f107f020d1f1b84b94ff5c4"}]}
+      },
+      "tiers": {
+        "8x16": {"quant": "UD-Q4_K_XL", "split": "row", "cards": 4, "replicas": 2, "kv": "rotor4", "ctx": 196608,
+                 "why": "two copies behind one endpoint, each over four cards with every expert in VRAM (not measured on this many cards yet)"},
+        "4x16": {"quant": "UD-Q4_K_XL", "split": "row", "cards": 4, "kv": "rotor4", "ctx": 196608,
+                 "why": "four 16 GB cards hold every expert in VRAM, none in system RAM (not measured on four cards yet)"},
+        "2x32": {"quant": "UD-Q4_K_XL", "split": "row", "kv": "rotor4", "ctx": 65536,
+                 "why": "53.4 GB of weights: split over both cards, with room for all or most experts in VRAM (not measured on 32 GB cards)"},
+        "1x32": {"quant": null,
+                 "why": "53.4 GB of weights: Ruby plans it for two cards or more"},
+        "2x16": {"quant": "UD-Q4_K_XL", "split": "row", "kv": "rotor4", "ctx": 65536, "add_weights_gb": -26.9,
+                 "host_ram_gb": 30, "host_ram_why": "the experts that do not fit in VRAM (pinned)",
+                 "why": "the most used experts stay in VRAM and the rest are read from system RAM; the 4-bit KV cache (rotor4) leaves more room for them"},
+        "1x16": {"quant": null,
+                 "why": "53.4 GB of weights: Ruby plans it for two cards or more"}
       }
     },
     "qwen3-embedding": {

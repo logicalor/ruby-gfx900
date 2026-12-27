@@ -1,6 +1,9 @@
 // g9-gen MODEL.gguf [-p PROMPT] [--chat] [--no-think] [-n N] [--temp T] [--top-k K] [--top-p P] [--seed S] [--ctx N] [--show-prompt]
 // Generate text with our engine (plain decode graph). --chat wraps PROMPT as a user turn with the model's template.
 // Prints prefill and decode speed (prefill is token-at-a-time until the prefill GEMM lands).
+// Parity checks: --check-n (check passes of every width against decode(), bit for bit) with G9_LOGIT_HASH=1 (one hash of the decode() logits: Qwen,
+// NemoChonk, Muse Glimmer); --mtp with G9_MTP_VERIFY_CHECK=1 (Qwen: a hash of the logits of the real MTP check passes) or 2 (also runs a wrong
+// proposal before each of the first 4 passes and drops it: the hash must stay the one of 1).
 #include "gguf_file.h"
 #include "config.h"
 #include "qwen35.h"
@@ -97,7 +100,7 @@ static int glimmer_lookup(const std::vector<int32_t> & h, int32_t * out, int nma
 
 // Muse Glimmer: plain decode (sampler), --lookup and / or --dflash-file F (prompt-lookup drafts, else DFlash-2's, as many as
 // GlDflCtl picks (G9_GL_DFL_ADAPT=0: all), verified by forward_n: a draft is kept while it is the token greedy decoding, or with
-// --temp the sampler's own draw for that place, gives; so the text is plain decoding's of the same --seed), --check-n (forward_n columns vs decode, bit for bit),
+// --temp the sampler's own draw for that place, gives; so the text is plain decoding's of the same --seed), --check-n (forward_n passes of every width vs decode, bit for bit),
 // --check-pf (decode vs batched prefill, KLD), --pp N (prefill bench). Ends at <|eot|> / <|end_of_text|>, never <|eom|>.
 static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const std::vector<int32_t> & toks, const std::string & prompt,
                        const char * path, bool chat, bool pfile, int n_gen, int n_ctx, SamplerParams sp, bool check_n, bool check_pf_, int pp,
@@ -180,33 +183,52 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
             m.prefill(toks.data(), (int) toks.size(), all.data());
             return check_pf(la, all, V);
         }
-        if (check_n) {   // after the prompt: n greedy tokens by decode(), then the same tokens as one forward_n, logits compared
-            const int n = std::min(Glimmer::NMAX, std::max(2, n_gen));
-            if (toks.size() < 2) { fprintf(stderr, "g9-gen: --check-n needs a prompt of 2+ tokens\n"); return 1; }
-            m.prefill(toks.data(), (int) toks.size() - 1);
-            const int base = m.n_past();
-            std::vector<int32_t> seq{toks.back()};
-            std::vector<std::vector<float>> dl;
+        if (check_n) {
+            // decode() logits of the prompt and of n greedy tokens after it, then the same tokens through forward_n passes of every width
+            // NMAX .. 1 with alternating partial commits, logits compared bit for bit. Up to WHOLE tokens all are checked from position 0
+            // on; of a longer prompt (its logits would fill the host's RAM) the last ones are, the rest read by the batched prefill
+            constexpr int WHOLE = 4096;
+            const int P = (int) toks.size(), ng = std::max(1, n_gen);
+            if (P < 1) { fprintf(stderr, "g9-gen: --check-n needs a prompt\n"); return 1; }
+            const int tail = P + ng <= WHOLE ? P : std::min(P, std::max(1, std::max(m.pchunk(), Glimmer::NMAX) - ng));
+            const int base = P - tail, n = tail + (base ? std::min(ng, std::max(m.pchunk(), Glimmer::NMAX) - tail) : ng);
+            defer_tap = true;   // the passes are not one sequence: nothing for a drafter to read
+            if (base) m.prefill(toks.data(), base);
+            std::vector<int32_t> seq(toks.begin() + base, toks.end());
+            std::vector<std::vector<float>> la;
             std::vector<float> row(V);
             for (int i = 0; i < n; ++i) {
-                m.decode(seq.back());
+                m.decode(seq[i]);
                 m.logits_to_host(row.data());
-                dl.push_back(row);
-                seq.push_back((int32_t) (std::max_element(row.begin(), row.end()) - row.begin()));
+                la.push_back(row);
+                if ((int) seq.size() < n && i + 1 == (int) seq.size()) seq.push_back((int32_t) (std::max_element(row.begin(), row.end()) - row.begin()));
             }
-            m.set_n_past(base);
-            m.forward_n(seq.data(), n);
-            int bad = 0;
-            for (int i = 0; i < n; ++i) {
-                m.row_to_host(m.logits_n(i), row.data());
-                const bool same = !memcmp(row.data(), dl[i].data(), (size_t) V * 4);
-                double md = 0;
-                for (int v = 0; v < V; ++v) md = std::max(md, (double) fabsf(row[v] - dl[i][v]));
-                if (!same) ++bad;
-                fprintf(stderr, "column %2d: %s (max |diff| %.3g)\n", i, same ? "bit-identical" : "DIFFERS", md);
+            const char * logit_hash = getenv("G9_LOGIT_HASH");
+            if (logit_hash && !strcmp(logit_hash, "1")) {   // as for Qwen: the same prompt with other flags or another build must print the same number
+                uint64_t h = 1469598103934665603ull;
+                for (auto & r : la) for (float x : r) { uint32_t u; memcpy(&u, &x, 4); h = (h ^ u) * 1099511628211ull; }
+                printf("decode logits: %zu rows, hash %016llx\n", la.size(), (unsigned long long) h);
             }
-            fprintf(stderr, "check-n: %d of %d columns differ\n", bad, n);
-            return bad ? 2 : 0;
+            if (base) m.set_n_past(base); else m.reset();   // at most a prefill chunk back: the sliding-window rows are still held
+            int it = 0, bad = 0, cols = 0;
+            double md = 0;
+            for (int s = 0; s < n;) {
+                const int w = std::min(Glimmer::NMAX - it % Glimmer::NMAX, n - s);   // NMAX, NMAX - 1, .. 1, NMAX, ..
+                m.forward_n(&seq[s], w);
+                for (int i = 0; i < w; ++i, ++cols) {
+                    m.row_to_host(m.logits_n(i), row.data());
+                    const std::vector<float> & want = la[s + i];
+                    if (!memcmp(row.data(), want.data(), (size_t) V * sizeof(float))) continue;
+                    if (!bad++) fprintf(stderr, "check-n: first difference at position %d (column %d of a pass of %d)\n", base + s + i, i, w);
+                    for (int v = 0; v < V; ++v) md = std::max(md, (double) std::fabs(row[v] - want[v]));
+                }
+                const int a = (it++ & 1) ? std::max(1, w / 2) : w;
+                m.commit(a);
+                s += a;
+            }
+            fprintf(stderr, "check-n: positions %d .. %d, %d passes\n", base, base + n - 1, it);
+            printf("check-n: %d of %d columns differ from decode() (max |diff| %.3g) -> %s\n", bad, cols, md, bad ? "FAIL" : "PASS");
+            return bad ? 1 : 0;
         }
         Sampler smp(sp, V);
         const int tkK = smp.topk_needed();
@@ -1124,6 +1146,19 @@ int main(int argc, char ** argv) {
         // G9_MTP_PROF=1: GPU time a cycle by phase (events; every phase ends in its top-k's stream sync):
         // draft body, draft lm_head, draft top-k, verify body, verify lm_head, verify top-k, commit + host
         const bool prof = getenv("G9_MTP_PROF") != nullptr;
+        // Correctness only: fingerprint real MTP verification rows. Mode 2
+        // also verifies a different proposal and discards it before retrying.
+        const char * verify_check = getenv("G9_MTP_VERIFY_CHECK");
+        const bool cancel_verify = verify_check && !strcmp(verify_check, "2");
+        const bool hash_verify = cancel_verify || (verify_check && !strcmp(verify_check, "1"));
+        // drop_n() clears rank 0 only: under a row or tensor split a commit() after it throws there and really commits on the other
+        // ranks, so the "nothing left to commit" probe is for one card and the layer split. The retry's forward_n sets every rank again.
+        const auto env_on = [](const char * v) { const char * e = getenv(v); return e && *e; };
+        const bool probe_commit = !env_on("G9_RSPLIT") && !env_on("G9_TSPLIT");
+        std::vector<float> verify_row(hash_verify ? V : 0);
+        std::vector<int32_t> trial(cancel_verify ? NM : 0);
+        uint64_t verify_hash = 1469598103934665603ull;
+        int verified_rows = 0, max_width = 0, cancelled = 0, partial = 0, full = 0;
         m.mtp_vocab = ms.vocab;   // reduced draft vocab (first N ids); --draft-vocab, G9_MTP_VOCAB or the head file
         // gap g (--mtp-gap, G9_MTP_GAP or the head file): adaptive depth - draft k + 1 only while draft k's top-1 logit leads its top-2 by >= g
         // (a Qwen4 head file's gap: DraftStop in its place, as g9-server)
@@ -1174,6 +1209,26 @@ int main(int argc, char ** argv) {
             dsum += dd;
             in[0] = y;
             for (int k = 0; k < dd; ++k) in[k + 1] = d[k];
+            if (cancel_verify && cancelled < 4) {
+                const int before = m.n_past();
+                std::copy_n(in.begin(), dd + 1, trial.begin());
+                trial[0] = (trial[0] + 1) % V;
+                m.forward_n(trial.data(), dd + 1);
+                int32_t ignored_id; float ignored_value;
+                m.topk_rows(m.logits_n(dd), V, 1, 1, &ignored_id, &ignored_value);
+                m.drop_n();
+                if (m.n_past() != before) throw std::runtime_error("MTP cancellation moved the committed cursor");
+                if (probe_commit) {
+                    bool rejected = false;
+                    try { m.commit(1); }
+                    catch (const std::runtime_error & ex) {
+                        if (strcmp(ex.what(), "qwen35: commit count")) throw;
+                        rejected = true;
+                    }
+                    if (!rejected) throw std::runtime_error("MTP cancellation left a committable proposal");
+                }
+                ++cancelled;
+            }
             pbeg();
             m.forward_n(in.data(), dd + 1);
             pmid();
@@ -1181,6 +1236,20 @@ int main(int argc, char ** argv) {
             pend(3);
             int a = 0;
             while (a < dd && d[a] == ys[a]) ++a;
+            if (hash_verify) {
+                max_width = std::max(max_width, dd + 1);
+                for (int col = 0; col <= dd; ++col) {
+                    m.row_to_host(m.logits_n(col), verify_row.data());
+                    for (float f : verify_row) {
+                        if (!std::isfinite(f)) throw std::runtime_error("nonfinite MTP verification logit");
+                        uint32_t bits;
+                        memcpy(&bits, &f, sizeof bits);
+                        verify_hash = (verify_hash ^ bits) * 1099511628211ull;
+                    }
+                    ++verified_rows;
+                }
+                if (a < dd) ++partial; else ++full;
+            }
             m.commit(a + 1);
             ctl.seen(md0, md0 >= 0 && md0 == ys[0], ng, a);
             ++cycles; acc_tot += a; ++hist[std::min(a, NM - 1)];
@@ -1205,6 +1274,9 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "spec: depth 2 in %ld of %ld cycles (adapt %d), draft vocab %d in %ld; lookup (k >= %d) %ld cycles, %ld drafts, %ld accepted (%.1f %%)\n",
                     ctl.n_d2, ctl.n_cyc, (int) ctl.adapt, ctl.vfix > 0 ? ctl.vfix : ctl.vcut, ctl.n_vcut, ctl.ngk, ctl.n_ng, ctl.n_ng_dr, ctl.n_ng_acc, 100.0 * ctl.n_ng_acc / std::max(1L, ctl.n_ng_dr));
         if (gap > 0) fprintf(stderr, "adaptive depth (gap %.2f): %.2f drafts a cycle\n", gap, (double) dsum / std::max(1, cycles));
+        if (hash_verify)
+            fprintf(stderr, "mtp verification: cycles=%d rows=%d width=%d cancelled=%d partial=%d full=%d hash=%016llx\n",
+                    cycles, verified_rows, max_width, cancelled, partial, full, (unsigned long long) verify_hash);
         if (prof) {
             const char * nm[7] = {"draft body", "draft lm_head", "draft top-k", "verify body", "verify lm_head", "verify top-k", "commit + host"};
             double tot = 0;
