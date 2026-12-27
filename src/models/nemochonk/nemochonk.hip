@@ -438,10 +438,15 @@ static __device__ __forceinline__ uint32_t wave_scan64(uint32_t v) {
     return v;
 }
 
-// Exact top-K of scores[0 .. n_kv) into out_idx via uint64_t overflow-free binary search for the K-th key, 256 threads. The order of
-// the indices (and which of the keys equal to the K-th are taken) depends on the scores alone: attention adds its terms up in this
-// order, so with places handed out by an atomic counter the same step gave other bits from run to run. sh_a, sh_b: 4 words of LDS
-static __device__ __forceinline__ void idx_topk_pick(const float * scores, int n_kv, int topk, int * out_idx, uint32_t * sh_a, uint32_t * sh_b) {
+// k[i] = the key of scores[t0 + 256 i], N loads in flight (past the end: the last score's, for the caller to leave out)
+template <int N>
+static __device__ __forceinline__ void idx_topk_keys(const float * scores, int n_kv, int t0, uint32_t (&k)[N]) {
+#pragma unroll
+    for (int i = 0; i < N; ++i) k[i] = f32_to_key(scores[min(t0 + i * 256, n_kv - 1)]);
+}
+
+// The topk-th largest key of scores[0 .. n_kv), 0 if there are fewer: a binary search, 32 passes over the scores (G9_NEMO_TOPK_RADIX=0)
+static __device__ __forceinline__ uint32_t idx_topk_bsearch(const float * scores, int n_kv, int topk, uint32_t * sh_a) {
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
     uint64_t lo = 0ULL, hi = 0xFFFFFFFFULL;
     for (int bit = 0; bit < 32; ++bit) {
@@ -457,13 +462,69 @@ static __device__ __forceinline__ void idx_topk_pick(const float * scores, int n
         else hi = mid - 1ULL;
         __syncthreads();
     }
+    return (uint32_t) lo;
+}
+
+// The same key from histograms of its 4 bytes, the top one first: 4 passes over the scores. hist: RADIX_BINS words of LDS, 8 counters a
+// byte value, a lane's by its number: scores are close to each other, so most of a wave would add to one counter, one lane after the other
+constexpr int RADIX_BINS = 256 * 8;
+static __device__ __forceinline__ uint32_t idx_topk_radix(const float * scores, int n_kv, int topk, uint32_t * hist, uint32_t * sh_a, uint32_t * sh_b) {
+    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+    if (n_kv < topk) return 0u;
+    uint32_t prefix = 0u, need = (uint32_t) topk;   // the key's upper bytes; its rank among the keys that share them
+#pragma unroll 1
+    for (int sh = 24; sh >= 0; sh -= 8) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) hist[tid * 8 + i] = 0u;
+        __syncthreads();
+        for (int t0 = tid; t0 < n_kv; t0 += 8 * 256) {
+            uint32_t k[8];
+            idx_topk_keys(scores, n_kv, t0, k);
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                if (t0 + i * 256 < n_kv && ((k[i] ^ prefix) >> sh) < 256u) atomicAdd(&hist[((k[i] >> sh) & 255u) * 8u + (uint32_t) (lane & 7)], 1u);
+        }
+        __syncthreads();
+        const uint32_t d = 255u - (uint32_t) tid;   // a thread a byte value, from the largest: s = the keys with this byte or a larger one
+        uint32_t c = 0u;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) c += hist[d * 8u + i];
+        uint32_t s = wave_scan64(c);
+        if (lane == 63) sh_a[wave] = s;
+        __syncthreads();
+#pragma unroll
+        for (int w = 0; w < 3; ++w) if (w < wave) s += sh_a[w];
+        if (s >= need && s - c < need) { sh_b[0] = d; sh_b[1] = s - c; }   // one thread: need is in 1 .. the keys counted
+        __syncthreads();
+        prefix |= sh_b[0] << sh;
+        need -= sh_b[1];
+        __syncthreads();
+    }
+    return prefix;
+}
+
+// Exact top-K of scores[0 .. n_kv) into out_idx, 256 threads. The order of the indices (and which of the keys equal to the K-th are
+// taken) depends on the scores alone: attention adds its terms up in this order, so with places handed out by an atomic counter the
+// same step gave other bits from run to run. RADIX: how the K-th key is found, the picks are the same. sh_a, sh_b: 4 words of LDS;
+// hist: RADIX_BINS (RADIX)
+template <bool RADIX>
+static __device__ __forceinline__ void idx_topk_pick(const float * scores, int n_kv, int topk, int * out_idx, uint32_t * sh_a, uint32_t * sh_b, uint32_t * hist) {
+    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+    uint32_t thresh;
+    if constexpr (RADIX) thresh = idx_topk_radix(scores, n_kv, topk, hist, sh_a, sh_b);
+    else thresh = idx_topk_bsearch(scores, n_kv, topk, sh_a);
+    constexpr int N = RADIX ? 8 : 1;
     // places: the keys above the K-th by thread, then those equal to it by thread
-    const uint32_t thresh = (uint32_t) lo;
     uint32_t gt = 0, eq = 0;
-    for (int t = tid; t < n_kv; t += 256) {
-        const uint32_t k = f32_to_key(scores[t]);
-        gt += k > thresh ? 1u : 0u;
-        eq += k == thresh ? 1u : 0u;
+    for (int t0 = tid; t0 < n_kv; t0 += N * 256) {
+        uint32_t k[N];
+        idx_topk_keys(scores, n_kv, t0, k);
+#pragma unroll
+        for (int i = 0; i < N; ++i) {
+            const bool in = t0 + i * 256 < n_kv;
+            gt += in && k[i] > thresh ? 1u : 0u;
+            eq += in && k[i] == thresh ? 1u : 0u;
+        }
     }
     const uint32_t sg = wave_scan64(gt), se = wave_scan64(eq);
     if (lane == 63) { sh_a[wave] = sg; sh_b[wave] = se; }
@@ -474,19 +535,27 @@ static __device__ __forceinline__ void idx_topk_pick(const float * scores, int n
         if (w < wave) { pg += sh_a[w]; pe += sh_b[w]; }
         pe += sh_a[w];
     }
-    for (int t = tid; t < n_kv; t += 256) {
-        const uint32_t k = f32_to_key(scores[t]);
-        if (k > thresh) { if ((int) pg < topk) out_idx[pg] = t; ++pg; }
-        else if (k == thresh) { if ((int) pe < topk) out_idx[pe] = t; ++pe; }
+    for (int t0 = tid; t0 < n_kv; t0 += N * 256) {
+        uint32_t k[N];
+        idx_topk_keys(scores, n_kv, t0, k);
+#pragma unroll
+        for (int i = 0; i < N; ++i) {
+            const int t = t0 + i * 256;
+            if (t >= n_kv) break;
+            if (k[i] > thresh) { if ((int) pg < topk) out_idx[pg] = t; ++pg; }
+            else if (k[i] == thresh) { if ((int) pe < topk) out_idx[pe] = t; ++pe; }
+        }
     }
 }
 
 // Graph-safe exact GPU top-K selection (K=2048)
+template <bool RADIX>
 __global__ void __launch_bounds__(256)
 k_nemo_idx_topk(const float * __restrict__ scores, const int * __restrict__ d_pos, int topk, int * __restrict__ out_idx) {
+    __shared__ uint32_t sh_h[RADIX ? RADIX_BINS : 1];
     __shared__ uint32_t sh_a[4];
     __shared__ uint32_t sh_b[4];
-    idx_topk_pick(scores, *d_pos + 1, topk, out_idx, sh_a, sh_b);
+    idx_topk_pick<RADIX>(scores, *d_pos + 1, topk, out_idx, sh_a, sh_b, sh_h);
 }
 
 // Graph-safe NoPE MQA (n_head_loc Q heads, 1 KV head, D=256, scale=1/16)
@@ -791,6 +860,81 @@ k_nemo_xchg_rmsnorm(const float * __restrict__ out_part, const float * __restric
     for (int i = tid; i < D; i += 256) lat_out[i] = sh_lat[i] * inv * norm_w[i];
 }
 
+// verify_n: an expert in GTT that several columns picked is read over PCIe once, into a staging slot in HBM2, and those columns' items
+// read it there. The router's ids are looked at here, on the card, so a decode graph holds the step (G9_NEMO_STAGE_GTT=0: not used).
+//   ids [n]        the columns' experts, n <= 256 (a thread an item); tbl: the layer's up pointers, an expert's down part is up_bytes on
+//   hot, hot_bytes the HBM2 pool: an expert whose pointer lies outside is in GTT
+//   up, dn [n]     out: each item's pointers, the staged copy's or the table's. The expert kernels take them as their tables, with the
+//                  items' own numbers as ids: their code and what they compute stay the same
+//   cnt [3]        += experts staged, GTT reads saved, experts without a slot
+// Grid=(blocks a slot, slots), Block=256. Every block finds the slots for itself (the same ones), block (0, 0) writes up and dn, and
+// block (x, s) copies part x of slot s: one launch, so a pass with nothing to stage pays one short kernel a layer
+__global__ void __launch_bounds__(256)
+k_nemo_stage_cold(const uint8_t * const * __restrict__ tbl, const int * __restrict__ ids, int n, const uint8_t * hot, size_t hot_bytes,
+                  uint8_t * __restrict__ stage, size_t slab_bytes, size_t up_bytes,
+                  const uint8_t ** __restrict__ up, const uint8_t ** __restrict__ dn, unsigned long long * __restrict__ cnt) {
+    __shared__ uint32_t sh_first[512];   // [expert] its first item
+    __shared__ uint32_t sh_slot[512];    // [expert] 0: one item, 1: several, 2 + s: several, in slot s
+    __shared__ uint32_t sh_sum[4];
+    __shared__ size_t sh_src;            // this slot's expert, as an offset from stage (a pointer out of LDS would make the copy flat loads)
+    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+    const uint32_t n_slot = gridDim.y, mine = blockIdx.y;
+    const bool on = tid < n;
+    sh_first[tid] = sh_first[tid + 256] = 0xFFFFFFFFu;
+    sh_slot[tid] = sh_slot[tid + 256] = 0u;
+    constexpr size_t NONE = ~(size_t) 0;
+    if (tid == 0) sh_src = NONE;
+    const int e = on ? ids[tid] : 0;
+    __syncthreads();
+    if (on) atomicMin(&sh_first[e], (uint32_t) tid);
+    const uint8_t * p = on ? tbl[e] : nullptr;
+    __syncthreads();
+    const bool lead = on && sh_first[e] == (uint32_t) tid;
+    if (on && !lead) sh_slot[e] = 1u;
+    __syncthreads();
+    const bool take = lead && sh_slot[e] == 1u && (size_t) (p - hot) >= hot_bytes;
+    uint32_t s = wave_scan64(take ? 1u : 0u);
+    if (lane == 63) sh_sum[wave] = s;
+    __syncthreads();
+#pragma unroll
+    for (int w = 0; w < 3; ++w) if (w < wave) s += sh_sum[w];
+    if (take && s <= n_slot) {
+        sh_slot[e] = 1u + s;             // slot s - 1
+        if (s - 1u == mine) sh_src = (size_t) p - (size_t) stage;
+    }
+    __syncthreads();
+
+    if (blockIdx.x == 0 && mine == 0u) {
+        const uint32_t v = on ? sh_slot[e] : 0u;
+        if (on) {
+            const uint8_t * q = v >= 2u ? stage + (size_t) (v - 2u) * slab_bytes : p;
+            up[tid] = q;
+            dn[tid] = q + up_bytes;
+        }
+        const int saved = __popcll(__ballot(v >= 2u && !lead));
+        if (lane == 0 && saved) atomicAdd(&cnt[1], (unsigned long long) saved);
+        if (tid == 255) {
+            const uint32_t st = min(s, n_slot);
+            if (s) atomicAdd(&cnt[0], (unsigned long long) st);
+            if (s > st) atomicAdd(&cnt[2], (unsigned long long) (s - st));
+        }
+    }
+
+    const size_t off = sh_src;
+    if (off == NONE) return;
+    const uint4 * src = (const uint4 *) (stage + off);
+    uint4 * dst = (uint4 *) (stage + (size_t) mine * slab_bytes);
+    const int n16 = (int) (slab_bytes / 16), step = gridDim.x * 256;
+    for (int i0 = blockIdx.x * 256 + tid; i0 < n16; i0 += 4 * step) {   // 4 loads in flight: PCIe takes a microsecond or two for one
+        const int i1 = i0 + step, i2 = i1 + step, i3 = i2 + step;
+        const uint4 a = src[i0], b = src[min(i1, n16 - 1)], c = src[min(i2, n16 - 1)], d = src[min(i3, n16 - 1)];
+        dst[i0] = a;
+        if (i1 < n16) dst[i1] = b;
+        if (i2 < n16) dst[i2] = c;
+        if (i3 < n16) dst[i3] = d;
+    }
+}
+
 struct PatchPair { uint8_t ** table; int idx; uint8_t * ptr; };
 struct PatchBatch { int n = 0; PatchPair items[64]; };
 __global__ void k_nemo_patch_ptrs(PatchBatch b) {
@@ -874,6 +1018,11 @@ static std::vector<int> choose_devs() {
 }
 
 constexpr size_t EXP_MARGIN = (size_t) 640 << 20;   // headroom for rocBLAS Gemm + runtime
+
+static bool env_on(const char * name, bool def) {
+    const char * e = getenv(name);
+    return e && *e ? atoi(e) != 0 : def;
+}
 
 static size_t env_bytes_pct(size_t free_b, size_t total_exp_b) {
     if (const char * p = getenv("G9_EXP_CACHE_PCT"); p && *p) {
@@ -1242,12 +1391,22 @@ k_nemo_idx_score_n(const float * __restrict__ iq_all, const float * __restrict__
 }
 
 // Batched exact top-K of k_nemo_idx_score_n's rows: Grid=rows, Block=256
+template <bool RADIX>
 __global__ void __launch_bounds__(256)
 k_nemo_idx_topk_n(const float * __restrict__ scores_all, RowPos pos, int t0, int row_stride, int topk, int * __restrict__ out_all) {
+    __shared__ uint32_t sh_h[RADIX ? RADIX_BINS : 1];
     __shared__ uint32_t sh_a[4];
     __shared__ uint32_t sh_b[4];
     const int row = blockIdx.x, tq = t0 + row;
-    idx_topk_pick(scores_all + (size_t) row * row_stride, pos.get() + tq + 1, topk, out_all + (size_t) tq * topk, sh_a, sh_b);
+    idx_topk_pick<RADIX>(scores_all + (size_t) row * row_stride, pos.get() + tq + 1, topk, out_all + (size_t) tq * topk, sh_a, sh_b, sh_h);
+}
+static void launch_idx_topk(hipStream_t st, bool radix, const float * scores, const int * d_pos, int topk, int * out) {
+    if (radix) k_nemo_idx_topk<true><<<1, 256, 0, st>>>(scores, d_pos, topk, out);
+    else       k_nemo_idx_topk<false><<<1, 256, 0, st>>>(scores, d_pos, topk, out);
+}
+static void launch_idx_topk_n(hipStream_t st, bool radix, int rows, const float * scores, RowPos pos, int t0, int stride, int topk, int * out) {
+    if (radix) k_nemo_idx_topk_n<true><<<rows, 256, 0, st>>>(scores, pos, t0, stride, topk, out);
+    else       k_nemo_idx_topk_n<false><<<rows, 256, 0, st>>>(scores, pos, t0, stride, topk, out);
 }
 
 // Batched causal NoPE MQA: Grid=(n_head_loc, T), Block=256
@@ -1585,6 +1744,10 @@ constexpr int PF_SLOTS = 3;
 constexpr int64_t HEAD_ROWS = 8192;
 constexpr int TOP2_PARTS = 64;    // k_nemo_top2's blocks a row
 constexpr int MTP_COLS = 16;      // rows of the MTP block's KV cache a launch (mtp_ingest)
+// verify_n's staging slots: at most so many, so many bytes, and a part of the room for experts (an expert is 1.6 MiB a card on two cards)
+constexpr int STAGE_SLOTS = 16, STAGE_PARTS = 16;   // PARTS: k_nemo_stage_cold's blocks a slot
+constexpr size_t STAGE_BYTES = (size_t) 32 << 20;
+constexpr size_t STAGE_ROOM_DIV = 8;
 
 // The low-bit KV cache's fp16 window: the first tokens and the latest ones. The query at position p reads the ring's rows of p - 63 .. p,
 // and a store at position s replaces the row of s - 96: rows up to p + 32 may be there already (a chunk's later tokens, rejected
@@ -1742,6 +1905,15 @@ struct NemoCard {
     DevBuf d_up_ptrs;
     DevBuf d_dn_ptrs;
     DevBuf d_hits;
+    bool topk_radix = true;                      // G9_NEMO_TOPK_RADIX
+
+    // verify_n's staging slots for GTT experts that several columns picked (k_nemo_stage_cold); none: 0 slots
+    int stage_slots = 0;
+    size_t hbm_bytes = 0;                        // of hbm_pool
+    std::vector<uint8_t> has_cold;               // [n_moe] the layer has experts in GTT (swaps keep their number)
+    DevBuf stage_pool;                           // [stage_slots][slab_bytes]
+    DevBuf stage_up, stage_dn, stage_ids;        // [vmax * n_expert_used]: an item's pointers, and its own number
+    DevBuf stage_cnt;                            // [3] k_nemo_stage_cold's cnt
 
     // Mapped cross-card (null without the fused exchange) & pinned embedding device aliases
     float * d_xchg_mine = nullptr, * d_xchg_other = nullptr;
@@ -1851,7 +2023,7 @@ static void rec_mqa(NemoCard & C, const NemoChonkConfig & c, const NemoCard::Lay
         nemo_mv_q8_one(C, *lr.idx_q_b, C.q8_buf.p, D / QK8, C.idx_iq.as<float>(), c.idx_heads * c.idx_dim, 1);
         k_nemo_idx_proj<<<c.idx_heads, 256, 0, st>>>(lr.idx_proj, C.cur.as<float>(), C.idx_iw.as<float>(), D, idx_scale);
         k_nemo_idx_score<<<256, 256, 0, st>>>(C.idx_iq.as<float>(), C.idx_iw.as<float>(), ikc, C.idx_scores.as<float>(), d_pos);
-        k_nemo_idx_topk<<<1, 256, 0, st>>>(C.idx_scores.as<float>(), d_pos, c.idx_topk, C.idx_topk.as<int>());
+        launch_idx_topk(st, C.topk_radix, C.idx_scores.as<float>(), d_pos, c.idx_topk, C.idx_topk.as<int>());
         if (!kr) k_nemo_mqa<<<C.attn_h_loc, 256, 0, st>>>(C.attn_q.as<float>(), kc, vc, C.idx_topk.as<int>(), d_pos, c.idx_topk, mqa_scale, C.attn_out.as<float>());
     }
     if (kr)
@@ -1896,15 +2068,24 @@ static void rec_moe(NemoCard & C, const NemoChonkConfig & c, const NemoCard::Lay
     // Routed MXFP4 experts (up + clamped ReLU^2, then weighted down)
     const uint8_t * const * up_tbl = C.d_up_ptrs.as<const uint8_t *>() + (size_t) m * c.n_expert;
     const uint8_t * const * dn_tbl = C.d_dn_ptrs.as<const uint8_t *>() + (size_t) m * c.n_expert;
+    const int * ids = B.ids;
+    if (T > 1 && C.stage_slots > 0 && C.has_cold[m]) {   // a column's experts all differ: at most T * ku / 2 have several items
+        k_nemo_stage_cold<<<dim3(STAGE_PARTS, std::min(C.stage_slots, T * ku / 2)), 256, 0, st>>>(
+            up_tbl, ids, T * ku, C.hbm_pool, C.hbm_bytes, C.stage_pool.as<uint8_t>(), C.slab_bytes, C.up_bytes,
+            C.stage_up.as<const uint8_t *>(), C.stage_dn.as<const uint8_t *>(), C.stage_cnt.as<unsigned long long>());
+        up_tbl = C.stage_up.as<const uint8_t *>();
+        dn_tbl = C.stage_dn.as<const uint8_t *>();
+        ids = C.stage_ids.as<int>();
+    }
     k_nemo_mxfp4_up_act<<<dim3(ff / 64, ku, T), 256, 0, st>>>(
-        up_tbl, B.ids, B.lat_in, B.h, c.moe_latent, ff, C.up_nsb, C.up_rg_bytes, clamp_c, inv_clamp);
+        up_tbl, ids, B.lat_in, B.h, c.moe_latent, ff, C.up_nsb, C.up_rg_bytes, clamp_c, inv_clamp);
     const dim3 dn_grid(c.moe_latent / 64, ku * T);
     if (C.dn_nsb >= 8) {
         k_nemo_mxfp4_down_w<8><<<dn_grid, 512, 0, st>>>(
-            dn_tbl, B.ids, B.wts, B.h, B.part, ff, c.moe_latent, C.dn_nsb, C.dn_rg_bytes);
+            dn_tbl, ids, B.wts, B.h, B.part, ff, c.moe_latent, C.dn_nsb, C.dn_rg_bytes);
     } else {
         k_nemo_mxfp4_down_w<4><<<dn_grid, 256, 0, st>>>(
-            dn_tbl, B.ids, B.wts, B.h, B.part, ff, c.moe_latent, C.dn_nsb, C.dn_rg_bytes);
+            dn_tbl, ids, B.wts, B.h, B.part, ff, c.moe_latent, C.dn_nsb, C.dn_rg_bytes);
     }
 
     // Sum top-10 + Cross-card 768-float exchange + RMSNorm (ffn_routed_norm)
@@ -1973,7 +2154,7 @@ struct NemoChonk::ExpState {
     std::vector<int> layer_idx, n_hbm;       // [n_moe] the model's layer number, the experts in HBM2
     size_t n_hot = 0, n_cold = 0;            // experts in HBM2 / GTT, all layers
     std::vector<uint64_t> lookups, hits, swaps;   // [n_moe]
-    int steps = 0;
+    int tokens = 0;                          // committed since the last look at the counters
     uint64_t total_hits = 0, total_misses = 0, total_swaps = 0;
     double swap_ms = 0.0;
     std::vector<int8_t> in_hbm;
@@ -2062,7 +2243,7 @@ void NemoChonk::each_card(const std::function<void(NemoCard &)> & f) {
 bool NemoChonk::graphs_on() const { return DGraphs::enabled() && (!comm_ || comm_->graph_safe()); }
 
 const char * NemoChonk::exchange() const {
-    if (comm_) return comm_->host_sync() ? "CommN, host-sync (test mode)" : "CommN";
+    if (comm_) return comm_->host_sync() ? "CommN, host-sync (test mode)" : comm_->all_p2p() ? "CommN, P2P" : "CommN, host memory";
     return fused_ ? "fused" : "none";
 }
 
@@ -2142,10 +2323,20 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
     if (n_cards_ > 1) {
         auto on = [](const char * n) { const char * e = getenv(n); return e && atoi(e) != 0; };
         const bool dup = std::set<int>(devs.begin(), devs.end()).size() < devs.size();
-        fused_ = n_cards_ == 2 && !dup && !on("G9_NEMO_COMM") && !on("G9_COMM_HOST_SYNC");
+        const char * ce = getenv("G9_NEMO_COMM");
+        const int want = !ce || !*ce || !strcmp(ce, "auto") ? -1 : atoi(ce);   // -1: CommN if the cards write each other's VRAM, 0: fused, 1: CommN
+        const bool may_fuse = n_cards_ == 2 && !dup && !on("G9_COMM_HOST_SYNC");
+        fused_ = may_fuse && want == 0;
         if (!fused_) {
             comm_floats_ = (size_t) U * c_.n_embd;
             comm_ = std::make_unique<CommN>(devs, comm_floats_);
+            if (may_fuse && want < 0 && !comm_->all_p2p()) {   // through host memory the fused exchange does the same in fewer kernels
+                fprintf(stderr, "nemochonk: no peer access between the two cards both ways: the fused exchange through host memory (G9_NEMO_COMM=1: CommN)\n");
+                comm_.reset();
+                fused_ = true;
+            }
+        }
+        if (comm_) {
             pool_ = std::make_unique<Pool>(devs_, n_cards_);
             if (!comm_->graph_safe())
                 fprintf(stderr, "nemochonk: %d ranks add up on the host (a card listed twice, or G9_COMM_HOST_SYNC): a test mode, slow, no HIP graphs\n", n_cards_);
@@ -2199,6 +2390,7 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
         C.conv_dim_loc = c_.gdp_conv_dim() / n_cards_;
         C.attn_h_loc = c_.n_head / n_cards_;
         C.use_mv9 = use_mv9_env;
+        C.topk_radix = env_on("G9_NEMO_TOPK_RADIX", true);
         G9_CK(hipStreamCreate(&C.st));
         C.gemm = std::make_unique<Gemm>(C.st);
         C.d_pos.alloc((size_t) VX * sizeof(int));   // [0]: the step's position; the others: k_nemo_pos_cols
@@ -2591,12 +2783,27 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
     const size_t slab_b = up_b + dn_b;
     const size_t total_exp_b = (size_t) n_pool * c_.n_expert * slab_b;
     size_t hbm_budget = env_bytes_pct(min_free, total_exp_b);
-    if (comm_) {   // G9_EXP_CACHE_PCT / _GB may ask for more than the cards have (two cards or one: as asked)
-        const size_t room = min_free > EXP_MARGIN ? min_free - EXP_MARGIN : 0;
+    const size_t room = min_free > EXP_MARGIN ? min_free - EXP_MARGIN : 0;
+    if (comm_ && !(n_cards_ == 2 && comm_->graph_safe())) {   // G9_EXP_CACHE_PCT / _GB may ask for more than the cards have (two cards or one: as asked)
         if (std::min(hbm_budget, total_exp_b) > room)
             fprintf(stderr, "nemochonk: G9_EXP_CACHE_PCT / _GB asks for %.2f GiB of experts a rank, the card with the least memory has room for %.2f\n",
                     (double) std::min(hbm_budget, total_exp_b) / (double) (1ULL << 30), (double) room / (double) (1ULL << 30));
         hbm_budget = std::min(hbm_budget, room);
+    }
+    // verify_n's staging slots come out of the experts' room, so the margin stays whole. With G9_EXP_CACHE_PCT / _GB the experts get what
+    // was asked, and the slots what is left of the room. None when every trunk expert is in HBM2
+    int stage_slots = 0;
+    if (vmax_ > 1 && env_on("G9_NEMO_STAGE_GTT", true) && std::min(hbm_budget, total_exp_b) < total_exp_b && vmax_ * c_.n_expert_used <= 256) {
+        const size_t want = std::min<size_t>({(size_t) STAGE_SLOTS, (size_t) (vmax_ * c_.n_expert_used / 2), STAGE_BYTES / slab_b});
+        auto given = [](const char * n) { const char * e = getenv(n); return e && *e; };
+        if (given("G9_EXP_CACHE_PCT") || given("G9_EXP_CACHE_GB"))
+            stage_slots = (int) std::min(want, room > hbm_budget ? (room - hbm_budget) / slab_b : 0);
+        else if (want * slab_b <= hbm_budget / STAGE_ROOM_DIV) {
+            stage_slots = (int) want;
+            hbm_budget -= want * slab_b;
+        }
+        fprintf(stderr, "nemochonk: verify staging: %d slots, %.1f MiB HBM2 a card, for GTT experts that several columns pick%s\n", stage_slots,
+                (double) ((size_t) stage_slots * slab_b) / (double) (1 << 20), stage_slots ? "" : " (no room)");
     }
     exp_ = std::make_unique<ExpState>();
     ExpState & X = *exp_;
@@ -2672,6 +2879,21 @@ NemoChonk::NemoChonk(const GGUFFile & f, const NemoChonkConfig & c, const NemoOp
         C.dn_rg_bytes = (size_t) C.dn_nsb * MX4_SB_BYTES;
         C.hbm_off = hbm_off;
         C.gtt_off = gtt_off;
+        for (int nh : X.n_hbm) C.has_cold.push_back(nh < c_.n_expert);
+        C.hbm_bytes = X.n_hot * slab_b;
+        if (stage_slots > 0) {
+            C.stage_slots = stage_slots;
+            C.stage_pool.alloc((size_t) stage_slots * slab_b);
+            const int items = vmax_ * c_.n_expert_used;
+            C.stage_up.alloc((size_t) items * sizeof(uint8_t *));
+            C.stage_dn.alloc((size_t) items * sizeof(uint8_t *));
+            C.stage_ids.alloc((size_t) items * sizeof(int));
+            C.stage_cnt.alloc(3 * sizeof(unsigned long long));
+            std::vector<int> own(items);
+            for (int i = 0; i < items; ++i) own[i] = i;
+            G9_CK(hipMemcpy(C.stage_ids.p, own.data(), C.stage_ids.n, hipMemcpyHostToDevice));
+            G9_CK(hipMemset(C.stage_cnt.p, 0, C.stage_cnt.n));
+        }
         if (X.n_hot > 0) G9_CK(hipMalloc(&C.hbm_pool, X.n_hot * slab_b));
         if (gtt_slabs > 0) {
             G9_CK(hipHostMalloc(&C.gtt_host, gtt_slabs * slab_b, hipHostMallocMapped | hipHostMallocPortable | hipHostMallocNonCoherent));
@@ -2783,7 +3005,7 @@ NemoChonk::~NemoChonk() {
     if (exp_ && (exp_->cfg.stats || exp_->saves())) {
         try {   // the last counts are still on the card, and reading them waits for the streams: that throws after an exchange timeout
             if (exp_->cfg.stats) print_stats();
-            else maybe_promote(true);
+            else maybe_promote(0, true);
         } catch (const std::exception & e) { fprintf(stderr, "nemochonk: the last expert counts are lost: %s\n", e.what()); }
         if (exp_->saves() && exp_->total_hits + exp_->total_misses > 0) exp_->save();
     }
@@ -2855,14 +3077,16 @@ void NemoChonk::reset() {
     }
 }
 
-void NemoChonk::maybe_promote(bool force_stats) {
+// n_tok: tokens about to be committed (a decode step's one; commit_verify and short prefills count theirs in ExpState::tokens). A look at
+// the counters every promote_every tokens, however many a verify pass kept. force_stats: read them now, no swaps; force_promo: with swaps
+void NemoChonk::maybe_promote(int n_tok, bool force_stats, bool force_promo) {
     if (!exp_ || (exp_->n_cold == 0 && !exp_->cfg.stats && !exp_->saves())) return;   // nothing to swap, and nobody asks for the counts
-    const bool force_promo = (exp_->steps < 0);
-    if (force_promo) exp_->steps = 0;
+    if (force_promo) exp_->tokens = 0;
     if (!force_stats && !force_promo) {
-        ++exp_->steps;
+        exp_->tokens += n_tok;
         const int iv = exp_->cfg.promote_every > 0 ? exp_->cfg.promote_every : 16;
-        if (exp_->steps % iv != 0) return;
+        if (exp_->tokens < iv) return;
+        exp_->tokens %= iv;
     }
 
     const int n_moe = exp_->n_moe, n_exp = exp_->n_exp;
@@ -2955,15 +3179,98 @@ void NemoChonk::maybe_promote(bool force_stats) {
     exp_->swap_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
+// ---- Checkpoints (nemochonk.h)
+
+hipStream_t NemoChonk::stream(int rank) const { return card_[rank]->st; }
+
+std::vector<StateRegion> NemoChonk::state_regions(int rank) const {
+    const NemoCard & C = *card_[rank];
+    const hipStream_t s = rank ? C.st : nullptr;
+    std::vector<StateRegion> r;
+    // k_win, v_win: the fp16 window of the low-bit KV, the MTP block's too. Its ring rows are of the latest positions, so they are gone
+    // once the sequence has moved on; the rows of k_cache / v_cache / ik_cache stay where they are
+    for (const DevBuf * b : {&C.conv_state, &C.ssm_state, &C.k_win, &C.v_win}) if (b->n) r.push_back({b->p, b->n, s});
+    if (mtp_) r.push_back({C.mt_h.p, (size_t) c_.n_embd * sizeof(float), s});   // the last position's trunk state (prepare_checkpoint)
+    return r;
+}
+
+std::vector<StateRegion> NemoChonk::state_regions() const {
+    std::vector<StateRegion> r;
+    for (int k = 0; k < n_cards_; ++k) for (const StateRegion & x : state_regions(k)) r.push_back(x);
+    return r;
+}
+
+std::vector<StateRegion> NemoChonk::seq_regions(int rank, int n) const {
+    if (n < 0 || n > o_.n_ctx) throw std::runtime_error("nemochonk: seq_regions out of range");
+    const NemoCard & C = *card_[rank];
+    const hipStream_t s = rank ? C.st : nullptr;
+    const size_t row = kv_rotor_row_bytes(o_.kv_type, c_.head_dim), irow = (size_t) c_.idx_dim * sizeof(__half);
+    std::vector<StateRegion> r;
+    if (n == 0) return r;
+    for (size_t a = 0; a < (size_t) C.n_attn; ++a) {
+        for (const DevBuf * b : {&C.k_cache, &C.v_cache}) r.push_back({b->as<uint8_t>() + a * o_.n_ctx * row, n * row, s});
+        r.push_back({C.ik_cache.as<uint8_t>() + a * o_.n_ctx * irow, n * irow, s});
+    }
+    if (mtp_ && n > 1) {   // row n - 1 needs token n: it is made from the state's mt_h
+        for (const DevBuf * b : {&C.mt_kc, &C.mt_vc}) r.push_back({b->p, (n - 1) * row, s});
+        r.push_back({C.mt_ikc.p, (n - 1) * irow, s});
+    }
+    return r;
+}
+
+void NemoChonk::prepare_checkpoint() {
+    no_verify("prepare_checkpoint");
+    if (mtp_ && mtp_->pend > 0) mtp_settle();
+}
+
+void NemoChonk::set_restored(int n) {
+    if (n < 0 || n > o_.n_ctx) throw std::runtime_error("nemochonk: set_restored out of range");
+    vf_tok_.clear();   // a pass that was not committed: the states before it are back
+    n_past_ = n;
+    logits_row_ = -1;
+    if (!mtp_) return;
+    mtp_->past = std::max(0, n - 1);   // as mtp_settle left it
+    mtp_->pend = n > 0 ? 1 : 0;
+    mtp_->next.clear();
+    mtp_->drafted = -1;
+}
+
+void NemoChonk::set_topk_radix(bool on) {
+    sync_all();
+    for (int r = 0; r < n_cards_; ++r) {
+        ScopedDev sd(devs_[r]);
+        card_[r]->graphs.invalidate();   // they hold the other kernel
+        card_[r]->topk_radix = on;
+    }
+}
+
+void nemo_topk_rows(const float * scores, int rows, int stride, int n_kv0, int topk, bool radix, int32_t * out) {
+    if (rows < 1 || n_kv0 < 1 || topk < 1 || n_kv0 + rows - 1 > stride) throw std::runtime_error("nemo_topk_rows: bad shape");
+    DevBuf d_sc((size_t) rows * stride * sizeof(float)), d_pos(sizeof(int)), d_out((size_t) rows * topk * sizeof(int));
+    const int pos = n_kv0 - 1;
+    G9_CK(hipMemcpy(d_sc.p, scores, d_sc.n, hipMemcpyHostToDevice));
+    G9_CK(hipMemcpy(d_pos.p, &pos, sizeof pos, hipMemcpyHostToDevice));
+    G9_CK(hipMemset(d_out.p, 0xFF, d_out.n));   // -1: a place that is not written shows
+    if (rows == 1) launch_idx_topk(nullptr, radix, d_sc.as<float>(), d_pos.as<int>(), topk, d_out.as<int>());
+    else launch_idx_topk_n(nullptr, radix, rows, d_sc.as<float>(), row_pos(d_pos.as<int>()), 0, stride, topk, d_out.as<int>());
+    G9_CK(hipMemcpy(out, d_out.p, d_out.n, hipMemcpyDeviceToHost));
+}
+
 void NemoChonk::print_stats() const {
     if (!exp_) return;
-    const_cast<NemoChonk *>(this)->maybe_promote(true);
+    const_cast<NemoChonk *>(this)->maybe_promote(0, true);
     const uint64_t tot = exp_->total_hits + exp_->total_misses;
     fprintf(stderr, "exp_cache: %llu / %llu hits (%.2f%%), %llu swaps (%.2f ms total), graphs %d cap / %lld rep\n",
             (unsigned long long) exp_->total_hits, (unsigned long long) tot,
             tot ? 100.0 * (double) exp_->total_hits / (double) tot : 100.0,
             (unsigned long long) exp_->total_swaps, exp_->swap_ms,
             card_[0]->graphs.captures(), (long long) card_[0]->graphs.replays());
+    if (const NemoCard & C = *card_[0]; C.stage_slots > 0) {   // maybe_promote(true) has waited for the streams, or nothing has run
+        ScopedDev sd(devs_[0]);
+        unsigned long long n[3] = {};
+        G9_CK(hipMemcpy(n, C.stage_cnt.p, sizeof n, hipMemcpyDeviceToHost));
+        fprintf(stderr, "exp_cache: verify staging: %llu GTT experts staged, %llu expert reads over PCIe saved a card, %llu experts without a slot\n", n[0], n[1], n[2]);
+    }
     if (exp_->cfg.stats < 2) return;
     fprintf(stderr, "  layer   hbm/ne     hit%%    lookups   swaps\n");
     for (int m = 0; m < exp_->n_moe; ++m) {
@@ -3024,7 +3331,7 @@ void NemoChonk::launch_step(uint64_t gkey, int pos, const std::function<void(Nem
 const float * NemoChonk::decode(int token) {
     no_verify("decode");
     if (n_past_ >= o_.n_ctx) throw std::runtime_error("nemochonk: context length exceeded");
-    maybe_promote(false);
+    maybe_promote(1);
     if (emb_busy_) sync_all();
 
     embed_row(f_, *emb_, token, h_emb_pin_);
@@ -3251,7 +3558,7 @@ void NemoChonk::forward_chunk(const int32_t * tokens, int T, bool need_logits, f
                         const int n_kv = pos0 + t0 + rows;   // of the last row
                         k_nemo_idx_score_n<<<dim3(std::min(256, (n_kv + 3) / 4), rows), 256, 0, st>>>(
                             C.pf_iq.as<float>(), C.pf_iw.as<float>(), ikc, C.pf_scores.as<float>(), row_pos(pos0), t0, o_.n_ctx);
-                        k_nemo_idx_topk_n<<<rows, 256, 0, st>>>(C.pf_scores.as<float>(), row_pos(pos0), t0, o_.n_ctx, c_.idx_topk, C.pf_topk_all.as<int>());
+                        launch_idx_topk_n(st, C.topk_radix, rows, C.pf_scores.as<float>(), row_pos(pos0), t0, o_.n_ctx, c_.idx_topk, C.pf_topk_all.as<int>());
                     }
                     idx_all = C.pf_topk_all.as<int>();
                 }
@@ -3436,10 +3743,8 @@ void NemoChonk::forward_chunk(const int32_t * tokens, int T, bool need_logits, f
     logits_row_ = -1;
     if (mtp_) mtp_feed(tokens, T, true);
     // Warm ExpCache on the prompt's active experts right after prefill!
-    if (exp_ && exp_->cfg.promote_every > 0 && T >= exp_->cfg.promote_every) {
-        exp_->steps = -1;
-        maybe_promote(false);
-    }
+    if (exp_ && exp_->cfg.promote_every > 0 && T >= exp_->cfg.promote_every) maybe_promote(0, false, true);
+    else if (exp_) exp_->tokens += T;
 }
 
 // ---- Speculative decoding ----
@@ -3453,7 +3758,7 @@ void NemoChonk::verify_n(const int32_t * tokens, int K) {
     no_verify("verify_n");
     if (K < 1 || K > vmax_) throw std::runtime_error("nemochonk: verify_n of " + std::to_string(K) + " columns (NemoOptions::spec_max " + std::to_string(vmax_) + ")");
     if (n_past_ + K > o_.n_ctx) throw std::runtime_error("nemochonk: context length exceeded");
-    maybe_promote(false);
+    maybe_promote(0);
     if (emb_busy_) sync_all();
 
     const int D = c_.n_embd;
@@ -3533,7 +3838,7 @@ void NemoChonk::verify_n(const int32_t * tokens, int K) {
                         const int rows = std::min(C.pf_score_rows, K - t0);
                         k_nemo_idx_score_n<<<dim3(256, rows), 256, 0, st>>>(
                             C.pf_iq.as<float>(), C.pf_iw.as<float>(), ikc, C.pf_scores.as<float>(), pos, t0, o_.n_ctx);
-                        k_nemo_idx_topk_n<<<rows, 256, 0, st>>>(C.pf_scores.as<float>(), pos, t0, o_.n_ctx, c_.idx_topk, C.pf_topk_all.as<int>());
+                        launch_idx_topk_n(st, C.topk_radix, rows, C.pf_scores.as<float>(), pos, t0, o_.n_ctx, c_.idx_topk, C.pf_topk_all.as<int>());
                     }
                 }
                 if (kr)
@@ -3596,6 +3901,7 @@ void NemoChonk::commit_verify(int n) {
         }
     }
     n_past_ += n;
+    if (exp_) exp_->tokens += n;   // the next pass's maybe_promote looks at them
     logits_row_ = n - 1;
     const std::vector<int32_t> tok(std::move(vf_tok_));
     vf_tok_.clear();
@@ -3700,6 +4006,24 @@ void NemoChonk::mtp_feed(const int32_t * tokens, int n, bool batched) {
     M.pend += n;
 }
 
+// The waiting rows but the last go into the cache, and the last one's trunk state moves to row 0 of mt_h: past = n_past - 1, pend = 1
+void NemoChonk::mtp_settle() {
+    Mtp & M = *mtp_;
+    const int m = M.pend - 1;
+    if (m < 1) return;
+    const size_t D = c_.n_embd;
+    const float * h[G9_MAX_CARDS] = {};
+    for (int r = 0; r < n_cards_; ++r) h[r] = card_[r]->mt_h.as<float>();
+    mtp_ingest(M.past, M.next.data(), h, m);
+    M.past += m; M.pend = 1;
+    M.next.clear();
+    for (int r = 0; r < n_cards_; ++r) {
+        ScopedDev sd(devs_[r]);
+        float * const p = card_[r]->mt_h.as<float>();
+        G9_CK(hipMemcpyAsync(p, p + (size_t) m * D, D * sizeof(float), hipMemcpyDeviceToDevice, card_[r]->st));
+    }
+}
+
 int NemoChonk::mtp_draft(int32_t tok, int depth, int32_t * out, float * lead) {
     if (!mtp_) throw std::runtime_error("nemochonk: no MTP block is loaded");
     no_verify("mtp_draft");
@@ -3710,22 +4034,12 @@ int NemoChonk::mtp_draft(int32_t tok, int depth, int32_t * out, float * lead) {
     if (p < 0 || depth < 1) return 0;
     if (M.past + M.pend != n_past_ || M.pend < 1) throw std::runtime_error("nemochonk: the MTP block's rows are out of step with the trunk's");
 
-    // the committed rows but the last, whose next token is tok
-    const int m = M.pend - 1;
-    if (m > 0) {
-        const float * h[G9_MAX_CARDS] = {};
-        for (int r = 0; r < n_cards_; ++r) h[r] = card_[r]->mt_h.as<float>();
-        mtp_ingest(M.past, M.next.data(), h, m);
-        M.past += m; M.pend = 1;
-        M.next.clear();
-    }
+    mtp_settle();   // the last committed row's next token is tok
     M.drafted = -1;
     for (int r = 0; r < n_cards_; ++r) {
         ScopedDev sd(devs_[r]);
         NemoCard & C = *card_[r];
-        float * const h = C.mt_h.as<float>();
-        if (m > 0) G9_CK(hipMemcpyAsync(h, h + (size_t) m * D, (size_t) D * sizeof(float), hipMemcpyDeviceToDevice, C.st));
-        G9_CK(hipMemcpyAsync(C.mt_hin.p, h, (size_t) D * sizeof(float), hipMemcpyDeviceToDevice, C.st));
+        G9_CK(hipMemcpyAsync(C.mt_hin.p, C.mt_h.p, (size_t) D * sizeof(float), hipMemcpyDeviceToDevice, C.st));
     }
 
     auto record = [&](NemoCard & C, int var) {

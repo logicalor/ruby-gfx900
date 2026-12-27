@@ -2,9 +2,10 @@
 // 1, 2, 4 or 8 cards (G9_RSPLIT=0,1 / 0,1,2,3 / 0,..,7) + bundled HBM2/GTT zero-copy MXFP4 ExpCache + pk_vperm (v_pk_fma_f16) MoE kernels.
 //
 // How the cards add their parts up:
-//   2 cards    a fused exchange: the kernel that needs a sum trades halves with the other card itself, through mapped host memory
-//   4, 8       CommN (comm_n.h): an all-reduce kernel before it, recorded into the decode graphs, one host thread a card
-//   G9_NEMO_COMM=1       CommN on two cards too: the same bits as the fused exchange, so two cards can check that path
+//   CommN (comm_n.h)     an all-reduce kernel before the one that needs the sum, recorded into the decode graphs, one host thread a card:
+//                        4 and 8 cards, and 2 cards that write each other's VRAM both ways
+//   the fused exchange   2 cards without that: the kernel that needs a sum trades halves with the other card itself, through mapped host memory
+//   G9_NEMO_COMM=0 / 1   two cards: always the fused exchange / always CommN (unset, -1, auto: as above). The same bits
 //   G9_ALLOW_DUP_DEVS=1  a card listed more than once (0,1,0,1: 4 ranks on 2 cards, for tests): CommN adds on the host, no graphs, slow
 // Another number of cards cuts the matrices' sums in other places, so its logits differ from this one's in the last bits, as 1 card's do
 // from 2 cards'. On one number of cards decode() and verify_n() agree bit for bit.
@@ -16,6 +17,7 @@
 #include <string>
 #include <vector>
 #include "cards.h"
+#include "ckpt.h"
 #include "config.h"
 #include "device.h"
 #include "gguf_file.h"
@@ -41,6 +43,10 @@ constexpr int NEMO_SPEC_COLS = 16;
 
 struct NemoCard;
 class CommN;
+
+// The indexer's top-K kernels alone, on the current card (tests). Row r of scores [rows][stride] has n_kv0 + r keys; out [rows][topk], -1
+// where nothing was written. rows 1: decode()'s kernel, else the batched one. radix: G9_NEMO_TOPK_RADIX's
+void nemo_topk_rows(const float * scores, int rows, int stride, int n_kv0, int topk, bool radix, int32_t * out);
 
 class NemoChonk {
 public:
@@ -78,6 +84,23 @@ public:
     void verify_logits_to_host(int row, float * out) const;            // n_vocab floats
     void verify_topk_to_host(int row, int k, int32_t * ids, float * vals) const;
     void commit_verify(int n_accept);
+
+    // ---- Checkpoints (ckpt.h: CheckpointStore, ConvArchive) of a state at n_past(), as Glimmer's: a rewind cannot get back the GDP states,
+    // the fp16 window of a low-bit KV cache, and the trunk state the MTP block's next row is made of. In this order:
+    //   save       prepare_checkpoint(), then copy state_regions()
+    //   restore    copy them back, then set_restored(n), n = the length they were saved at. The KV and indexer rows [0, n) must still be
+    //              that sequence's: rows past n may have been written over, else copy seq_regions(rank, n) back too (chat resume)
+    // The next forward() / decode() then gives the bits it gave after the save. The current logits are not part of it: feed a token first.
+    // Region order: card after card; a region of a card past the first has its stream (CheckpointStore then keeps checkpoints in host RAM).
+    // A ConvArchive copies on one stream: one a card, with state_regions(rank), seq_regions(rank, n) and stream(rank)
+    std::vector<StateRegion> state_regions() const;
+    std::vector<StateRegion> state_regions(int rank) const;
+    std::vector<StateRegion> seq_regions(int rank, int n) const;   // K, V and indexer rows [0, n) of every attention layer, the MTP block's too
+    hipStream_t stream(int rank = 0) const;
+    void prepare_checkpoint();        // the MTP block's waiting rows but the last are made (no output changes)
+    void set_restored(int n);
+
+    void set_topk_radix(bool on);     // G9_NEMO_TOPK_RADIX for this object from here on (tests, A/B in one process)
 
     // The MTP block. Row p of its KV cache is made of (token p + 1, the trunk's state at p). decode(), forward() and
     // commit_verify() keep the rows of committed tokens up to date, so a caller only drafts.
@@ -131,7 +154,8 @@ private:
     void top2_rows(int row0, int n, int32_t * ids, float * lead) const;
     // one step of all cards: rec's kernels, captured once a key and replayed (DGraphs), d_pos = pos
     void launch_step(uint64_t key, int pos, const std::function<void(NemoCard &)> & rec);
-    void maybe_promote(bool force_stats = false);
+    void mtp_settle();
+    void maybe_promote(int n_tok, bool force_stats = false, bool force_promo = false);
     void sync_all() const;
     void forward_chunk(const int32_t * tokens, int T, bool need_logits, float * all_logits);
 };

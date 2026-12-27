@@ -1,5 +1,6 @@
 // g9-nemo-spec-test MODEL.gguf [--mtp-file mtp-NemoChonk-*.gguf] [--prompt TEXT | --prompt-file F] [--raw] [--n-gen N] [--ctx N]
 //                   [--depth D] [--width K] [--stress N] [--seed S] [--save-ref F | --cmp-ref F]
+// g9-nemo-spec-test [MODEL.gguf ..] --test-topk    g9-nemo-spec-test MODEL.gguf .. --test-ckpt
 // NemoChonk's speculative decoding against plain decode(), greedy, on 1, 2, 4 or 8 cards (G9_RSPLIT=0,1 / 0,1,2,3 / ..). 4 ranks on two
 // cards: G9_ALLOW_DUP_DEVS=1 G9_RSPLIT=0,1,0,1 (sums on the host, no graphs: slow). Without a prompt: two built-in
 // ones, a file to write out again (copies) and prose (none). For each prompt:
@@ -12,7 +13,13 @@
 // counts, or two ways to exchange (G9_NEMO_COMM=1). The first need not agree by bits (nemochonk.h: another split adds up in another
 // order), so what fails is a mean KL divergence over 0.01, a wrong split; bits, top-1 flips and the largest logit difference are printed.
 // --need-bits: any other bit fails too (the same card count).
+// --test-topk, --test-ckpt: these tests alone (without a prompt: a short one and one past the indexer's top-K).
+//   topk    the indexer's top-K by the radix search against the plain one (G9_NEMO_TOPK_RADIX) and a CPU's: the kernels on made-up scores
+//           (ties, zeros of both signs, any bits), which needs no model; with one, plain decode's logits with either, and verify_n's
+//   ckpt    state_regions() / set_restored() in a CheckpointStore and, with seq_regions(), a ConvArchive a card: the logits (bits) and the
+//           MTP block's drafts after a restore are those of a run that never stopped. Run it with G9_KV=rotor4 too (the fp16 window)
 // Prints diffs, acceptance by draft position and tok/s (a mode's second run: the first one captures its graphs). Exit code 1: a diff.
+#include "ckpt.h"
 #include "config.h"
 #include "fit.h"
 #include "gguf_file.h"
@@ -258,9 +265,203 @@ static std::string builtin_edit() {
     return s + "\nWrite the whole file out again without the line numbers, and rename load_config to read_config. Reply with one code block only.";
 }
 
+// ---- --test-topk
+
+// k_nemo_idx_topk's contract on the CPU: the keys above the K-th largest, by (index % 256, index), then those equal to it
+static std::vector<int32_t> topk_ref(const float * sc, int n, int K) {
+    std::vector<uint32_t> k(n);
+    for (int i = 0; i < n; ++i) { uint32_t u; memcpy(&u, sc + i, 4); k[i] = u >> 31 ? ~u : u ^ 0x80000000u; }
+    uint32_t th = 0;
+    if (n >= K) {
+        std::vector<uint32_t> s = k;
+        std::nth_element(s.begin(), s.begin() + (K - 1), s.end(), std::greater<uint32_t>());
+        th = s[K - 1];
+    }
+    std::vector<int32_t> o;
+    for (int eq = 0; eq < 2; ++eq)
+        for (int t = 0; t < 256; ++t)
+            for (int i = t; i < n; i += 256) if (eq ? k[i] == th : k[i] > th) o.push_back(i);
+    o.resize(K, -1);   // places nothing is written to
+    return o;
+}
+
+static int topk_kernels(uint32_t seed) {
+    constexpr int K = 2048;
+    static const char * kinds[] = {"normal", "all zero", "mostly zero", "negative ties", "special values", "any bits", "last bits"};
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0f, 3.0f);
+    int bad = 0, n_case = 0;
+    for (int kind = 0; kind < 7; ++kind)
+        for (int n : {1, 2040, 2048, 2049, 5104, 16384, 50000})
+            for (int rows : {1, 16}) {
+                const int stride = n + rows - 1;
+                std::vector<float> sc((size_t) rows * stride);
+                for (float & v : sc) {
+                    const uint32_t r = rng();
+                    static const float sp[5] = {0.0f, -0.0f, INFINITY, -INFINITY, 1e-42f};
+                    if (kind == 0) v = nd(rng);
+                    else if (kind == 1) v = 0.0f;
+                    else if (kind == 2) v = r % 3 ? 0.0f : nd(rng);
+                    else if (kind == 3) v = -(float) (r % 7);
+                    else if (kind == 4) v = sp[r % 5] * (float) (1 + r / 5 % 50);
+                    else if (kind == 5) memcpy(&v, &r, 4);
+                    else v = 1.0f + (float) (r % 1000) * 1.1920929e-7f;
+                }
+                std::vector<int32_t> a((size_t) rows * K), b(a.size());
+                nemo_topk_rows(sc.data(), rows, stride, n, K, false, a.data());
+                nemo_topk_rows(sc.data(), rows, stride, n, K, true, b.data());
+                for (int r = 0; r < rows; ++r, ++n_case) {
+                    const std::vector<int32_t> w = topk_ref(sc.data() + (size_t) r * stride, n + r, K);
+                    const bool pa = std::equal(w.begin(), w.end(), a.begin() + (size_t) r * K), pb = std::equal(w.begin(), w.end(), b.begin() + (size_t) r * K);
+                    if ((!pa || !pb) && bad < 10) fprintf(stderr, "  topk: %s, %d keys, row %d of %d: %s%s\n", kinds[kind], n + r, r, rows, pa ? "" : "plain wrong ", pb ? "" : "radix wrong");
+                    bad += !pa || !pb;
+                }
+            }
+    printf("topk kernels          %d/%d rows of scores differ (radix, plain, CPU)\n", bad, n_case);
+    return bad;
+}
+
+// decode and verify_n with the radix search against decode with the plain one
+static int topk_model(Test & T, int width, uint32_t seed, size_t p) {
+    std::vector<uint64_t> h0, h1;
+    double sec[2] = {};
+    T.m.set_topk_radix(false);
+    const std::vector<int32_t> ref = T.plain(sec[0], &h0);
+    T.m.set_topk_radix(true);
+    int bad = diffs(ref, T.plain(sec[1], &h1), "radix");
+    for (size_t i = 0; i < h0.size(); ++i) bad += h0[i] != h1[i];
+    long rows = 0;
+    const int b = T.stress(ref, h0, width, seed, T.m.has_mtp(), rows);
+    printf("prompt %zu topk         decode: %d diffs (ids, logits rows) in %d tokens; verify_n: %d/%ld logits rows differ\n", p + 1, bad, T.n_gen, b, rows);
+    return bad + b;
+}
+
+// ---- --test-ckpt
+
+struct Run {
+    std::vector<int32_t> ids, drafts;
+    std::vector<uint64_t> hs;   // of the logits after each token
+    // positions at which b differs, and whether the drafts do
+    int diff(const Run & b, const char * what) const {
+        int n = 0;
+        for (size_t i = 0; i < hs.size(); ++i) n += i >= b.hs.size() || hs[i] != b.hs[i];
+        const bool d = drafts != b.drafts, t = ids != b.ids;
+        printf("  %-46s %d/%zu logits rows differ, tokens %s, MTP drafts %s\n", what, n, hs.size(), t ? "DIFFER" : "same",
+               drafts.empty() ? "none" : d ? "DIFFER" : "same");
+        return n + d + t;
+    }
+};
+
+// n greedy decode steps from tok (< 0: from the current logits). Every third step the MTP block drafts first: its rows wait in between
+static Run go_on(NemoChonk & m, int n, int32_t tok = -1) {
+    Run R;
+    std::vector<float> lg(m.n_vocab());
+    auto note = [&] { m.logits_to_host(lg.data()); R.hs.push_back(hash_row(lg)); tok = (int32_t) (std::max_element(lg.begin(), lg.end()) - lg.begin()); };
+    if (tok < 0) note();
+    for (int i = 0; i < n; ++i) {
+        if (m.has_mtp() && i % 3 == 2) {
+            int32_t d[3];
+            const int k = m.mtp_draft(tok, 3, d, nullptr);
+            R.drafts.insert(R.drafts.end(), d, d + k);
+        }
+        R.ids.push_back(tok);
+        m.decode(tok);
+        note();
+    }
+    return R;
+}
+
+static int test_ckpt(Test & T, size_t p) {
+    NemoChonk & m = T.m;
+    const std::vector<int32_t> & P = T.prompt;
+    const int N = (int) P.size(), ub = m.n_ubatch(), n_gen = T.n_gen;
+    if (N < 4) throw std::runtime_error("--test-ckpt: the prompt is too short");
+    const int cut = N * 2 / 3 >= ub ? N * 2 / 3 / ub * ub : N / 2;
+    CheckpointStore ck(m.state_regions(), 0, 0);   // for the size
+    const size_t per = ck.bytes_per_checkpoint();
+    CheckpointStore store(m.state_regions(), m.n_cards() == 1 ? 1 : 0, 4 * per);
+    printf("prompt %zu ckpt         %d tokens, checkpoint at %d, %d generated, %.1f MiB a checkpoint\n", p + 1, N, cut, n_gen, (double) per / (1 << 20));
+    if (N - cut + n_gen < 97) printf("  note: under 97 tokens after the checkpoint do not write over all of a low-bit KV cache's fp16 window (--n-gen)\n");
+    int bad = 0;
+    auto rest = [&] { m.forward(P.data() + cut, N - cut, true); };
+    auto save = [&](const std::vector<int32_t> & t) { m.prepare_checkpoint(); store.save(t, m.stream()); };
+    auto restore = [&](const std::vector<int32_t> & t, int want) {
+        const int n = (int) store.restore_longest(t, m.stream());
+        if (n != want) throw std::runtime_error("--test-ckpt: restored " + std::to_string(n) + " tokens, not " + std::to_string(want) + " (no room for a checkpoint?)");
+        m.set_restored(n);
+    };
+
+    m.reset(); m.forward(P.data(), cut, false); rest();
+    const Run ref = go_on(m, n_gen);
+    m.reset(); m.forward(P.data(), cut, false); save({P.begin(), P.begin() + cut}); rest();
+    bad += ref.diff(go_on(m, n_gen), "a checkpoint taken on the way");
+    restore(P, cut); rest();
+    bad += ref.diff(go_on(m, n_gen), "restored after the reply");
+    if (m.spec_max() > 1) {
+        const int32_t t[2] = {ref.ids[0], ref.ids[0]};
+        m.verify_n(t, 2);   // not committed
+        restore(P, cut); rest();
+        bad += ref.diff(go_on(m, n_gen), "restored after a pass that was not committed");
+    }
+
+    // in the middle of a reply, right after a pass whose drafts were partly refused
+    restore(P, cut); rest();
+    std::vector<int32_t> seq = P;
+    if (const int K = std::min({m.spec_max(), 8, n_gen}); K > 2) {
+        std::vector<int32_t> t(ref.ids.begin(), ref.ids.begin() + K);
+        t[K - 1] = (t[K - 1] + 1) % m.n_vocab();
+        m.verify_n(t.data(), K);
+        m.commit_verify(K - 1);
+        seq.insert(seq.end(), t.begin(), t.end() - 1);
+    }
+    const int at = m.n_past();
+    const int32_t tok = ref.ids[at - N];
+    save(seq);
+    const Run mid = go_on(m, n_gen, tok);
+    Run tail;   // the reference's part
+    tail.hs.assign(ref.hs.begin() + (at - N) + 1, ref.hs.end());
+    bad += tail.diff(Run{tail.ids, tail.drafts, {mid.hs.begin(), mid.hs.begin() + (long) tail.hs.size()}}, "a checkpoint after verify_n, against the reply");
+    restore(seq, at);
+    bad += mid.diff(go_on(m, n_gen, tok), "restored to the middle of the reply");
+
+    // chat resume: another conversation has written over the rows
+    restore(seq, at);
+    std::vector<std::unique_ptr<ConvArchive>> arch;
+    for (int k = 0; k < m.n_cards(); ++k) {
+        const std::vector<StateRegion> st = m.state_regions(k), rows = m.seq_regions(k, at);
+        size_t sb = 0, rb = 0;
+        for (auto & x : st) sb += x.bytes;
+        for (auto & x : rows) rb += x.bytes;
+        arch.push_back(std::make_unique<ConvArchive>(sb + rb + ((size_t) 64 << 20), sb));
+        if (!arch[k]->put(seq, rows, {{(size_t) at, nullptr, false}}, m.stream(k), st)) throw std::runtime_error("--test-ckpt: no pinned memory for the conversation's rows");
+    }
+    m.reset();
+    m.forward(std::vector<int32_t>(P.rbegin(), P.rend()).data(), N, true);
+    (void) go_on(m, std::min(n_gen, 16));
+    for (int k = 0; k < m.n_cards(); ++k) {
+        ConvArchive::Ref ref_k;
+        if (arch[k]->find(seq, seq.size(), ref_k) != (size_t) at) throw std::runtime_error("--test-ckpt: the archive lost the conversation");
+        arch[k]->load(ref_k, m.seq_regions(k, at), m.state_regions(k), m.stream(k));
+    }
+    m.set_restored(at);
+    bad += mid.diff(go_on(m, n_gen, tok), "rows and state from a ConvArchive");
+    printf("prompt %zu ckpt         %s\n", p + 1, bad ? "FAIL" : "ok");
+    return bad;
+}
+
+// a log of more than min_tok tokens, no two lines the same
+static std::string builtin_long(const Text & tx, int min_tok) {
+    static const char * what[] = {"pump", "valve", "fan", "boiler", "sensor", "door"}, * how[] = {"was replaced", "ran hot", "was found open", "lost power", "passed its test"};
+    std::string s = "This is the log of a plant:\n\n";
+    std::mt19937 rng(5);
+    for (int i = 1; i % 32 || (int) tx.tokenize(s, false, false).size() <= min_tok; ++i)
+        s += "Entry " + std::to_string(i) + ": the " + what[rng() % 6u] + " in hall " + std::to_string(rng() % 90u + 10u) + " " + how[rng() % 5u] + " after " + std::to_string(rng() % 900u + 100u) + " hours.\n";
+    return s + "\nWhich hall had the most trouble, and what should be looked at first? Explain in detail.";
+}
+
 int main(int argc, char ** argv) {
     std::string model, mtp_file, text, save_ref, cmp_file;
-    bool raw = false, need_bits = false;
+    bool raw = false, need_bits = false, t_topk = false, t_ckpt = false;
     int n_gen = 256, n_ctx = 0, depth = 3, width = NEMO_SPEC_COLS, n_stress = -1;
     uint32_t seed = 1;
     for (int i = 1; i < argc; ++i) {
@@ -281,6 +482,8 @@ int main(int argc, char ** argv) {
         else if (a == "--save-ref") save_ref = next();
         else if (a == "--cmp-ref") cmp_file = next();
         else if (a == "--need-bits") need_bits = true;
+        else if (a == "--test-topk") t_topk = true;
+        else if (a == "--test-ckpt") t_ckpt = true;
         else if (a == "--n-gen") n_gen = atoi(next());
         else if (a == "--ctx") n_ctx = atoi(next());
         else if (a == "--depth") depth = atoi(next());
@@ -290,11 +493,17 @@ int main(int argc, char ** argv) {
         else if (a[0] != '-' && model.empty()) model = a;
         else { fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
-    if (model.empty() || n_gen < 2 || width < 2 || width > NEMO_SPEC_COLS || depth < 1 || depth >= width ||
+    if (model.empty() && t_topk && !t_ckpt) {
+        const int bad = topk_kernels(seed);
+        printf("%s\n", bad ? "FAIL" : "PASS");
+        return bad ? 1 : 0;
+    }
+    if (model.empty() || n_gen < 2 || ((t_topk || t_ckpt) && !(save_ref.empty() && cmp_file.empty())) || width < 2 || width > NEMO_SPEC_COLS || depth < 1 || depth >= width ||
         (!save_ref.empty() && !cmp_file.empty()) || (need_bits && cmp_file.empty())) {
         fprintf(stderr, "usage: g9-nemo-spec-test MODEL.gguf [--mtp-file F] [--prompt TEXT | --prompt-file F] [--raw] [--n-gen N >= 2] [--ctx N]\n"
                         "       [--depth D < K] [--width K 2..%d] [--stress N tokens, 0: skip] [--seed S]\n"
-                        "       [--save-ref F | --cmp-ref F [--need-bits]]\n", NEMO_SPEC_COLS);
+                        "       [--save-ref F | --cmp-ref F [--need-bits]] | [--test-topk] [--test-ckpt]\n"
+                        "       g9-nemo-spec-test --test-topk (the kernels alone, no model)\n", NEMO_SPEC_COLS);
         return 2;
     }
     try {
@@ -305,6 +514,7 @@ int main(int argc, char ** argv) {
         if (mc.arch != Arch::NEMOCHONK) throw std::runtime_error("not a NemoChonk model: " + f.arch());
         std::vector<std::string> texts;
         if (!text.empty()) texts = {text};
+        else if (t_topk || t_ckpt) texts = {builtin_edit(), builtin_long(tx, mc.nemo.idx_topk + 300)};
         else texts = {builtin_edit(), "Explain in a few paragraphs why the sky is blue at noon and red at sunset."};
         std::vector<std::vector<int32_t>> prompts;
         int longest = 0;
@@ -313,7 +523,7 @@ int main(int argc, char ** argv) {
             longest = std::max(longest, (int) prompts.back().size());
         }
         NemoOptions o;
-        o.n_ctx = std::max({n_ctx, longest + n_gen + 32, 4096});
+        o.n_ctx = std::max({n_ctx, longest + (t_ckpt ? 2 : 1) * n_gen + 32, 4096});
         o.n_ubatch = fit_nemo_ubatch();
         o.mtp_path = mtp_file;
         o.spec_max = width;
@@ -334,11 +544,17 @@ int main(int argc, char ** argv) {
         NemoChonk m(f, mc.nemo, o);
         printf("%d card%s, exchange: %s, graphs %s\n", m.n_cards(), m.n_cards() > 1 ? "s" : "", m.exchange(), m.graphs_on() ? "on" : "off");
 
-        int bad = 0;
+        int bad = t_topk ? topk_kernels(seed) : 0;
         for (size_t p = 0; p < prompts.size(); ++p) {
             fprintf(stderr, "\n== prompt %zu: %zu tokens, %d generated (positions %s the indexer's top %d)\n", p + 1, prompts[p].size(), n_gen,
                     (int) prompts[p].size() + n_gen > mc.nemo.idx_topk ? "past" : "within", mc.nemo.idx_topk);
             Test T{m, prompts[p], n_gen, {}};
+            if (t_topk || t_ckpt) {
+                if (t_topk) bad += topk_model(T, width, seed, p);
+                if (t_ckpt) bad += test_ckpt(T, p);
+                fflush(stdout);
+                continue;
+            }
             T.alt.sync(strip_numbers(tx, texts[p]));
             std::vector<uint64_t> h1, h2;
             double sec = 0, dummy = 0;

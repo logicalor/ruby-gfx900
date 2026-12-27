@@ -78,6 +78,12 @@ public:
     bool graph_safe() const { return !host_sync_; }
     // src's card writes dst's VRAM directly (as probed, p2p_mode applied; a refused allocation still falls back to host memory)
     bool can_peer(int src_rank, int dst_rank) const { return peer_[src_rank][dst_rank]; }
+    // every mailbox of the all-reduces is in its reader's VRAM, as allocated (false: some in host memory, host-sync mode, or one rank)
+    bool all_p2p() const {
+        if (host_sync_ || n_ < 2) return false;
+        for (auto & row : box_) for (const Box & b : row) if (b.mem && b.owner < 0) return false;
+        return true;
+    }
 
 private:
     // a mailbox w -> r: 2 slots of data, then the flags of the 2 slots. The same memory as w's card and as r's card address it
