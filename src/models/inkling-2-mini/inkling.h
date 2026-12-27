@@ -16,6 +16,8 @@
 
 namespace g9 {
 
+class Gemm;
+
 bool inkling_is_mat(const TensorInfo & t);   // the tensors Inkling uploads as matrices (Weights::load is_mat)
 
 struct InkOptions {
@@ -114,6 +116,14 @@ private:
     DevBuf dit_;                  // mmq_dense items for every chunk size 1 .. T_ (dit_sl_ slots each), built for dit_nc_ rows an item
     std::vector<int> dit_h_;
     int dit_nc_ = 0, dit_sl_ = 0;
+    // prefill chunks of G9_INK_GEMM_MIN (32) tokens or more: the attention projections (q, gate, k, v, output) as fp16 GEMMs
+    // (Gemm: the weights dequantised a chunk, the next matmul's while one runs) instead of mmq_dense / mv_q8. G9_INK_GEMM_PF
+    // (default 1 on gfx900, else 0). Other rounding (fp16 activations and sums): prefill KLD gate. Not the logits: output.weight
+    // in fp16 is 0.9 GB. Made at the first such chunk, if the card has the room (gemm_need); else the paths above, with a note.
+    std::unique_ptr<Gemm> gemm_;
+    bool gemm_tried_ = false, gpf_ = false;   // gpf_: this chunk runs its projections on gemm_
+    size_t gemm_need() const;                 // device bytes of gemm_'s two weight slots and its fp16 activations / outputs
+    bool gemm_chunk(int nt);                  // gpf_ for a chunk of nt tokens
     void rms_q8(int nr, const float * const * x, const float * const * w, float * y, void * yq);   // nr <= 3 [T][n_embd] inputs
     void mvd(const float * W, int K, int N, const float * x, float * out);   // fp32 dense [N][K], T tokens
     void conv(const float * x, const float * w, float * st, int C, const float * dyn, int heads, float * out, const float * res);   // out = res + conv

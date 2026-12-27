@@ -8,6 +8,7 @@
 #include "g9_dot.h"
 #include "upload.h"
 #include "mv.h"
+#include "gemm.h"
 #include <hip/hip_fp16.h>
 #include <algorithm>
 #include <cmath>
@@ -1477,10 +1478,12 @@ __global__ void k_gather(const uint32_t * __restrict__ src, const int * __restri
 // padded to 8 (pad rows: token 0, outputs unused); MMQ items of up to mg / md rows (e | rows << 16, r0) in expert
 // order, then (0, 0) items (rows 0: the kernel returns) up to gmax / dmax; cnt = rows, gate_up items, down items. The
 // rows of an expert are in atomic order (a row's values do not depend on its place: the same results as the host build).
+// xg / xd: that matrix runs on the items kernel (mv_q8_items), whose items are (e, r0), always mg / md rows (a divisor of 8), and
+// which has no empty item: the ones past the built count repeat the first item (row 0's expert). They write the same bits.
 __global__ void __launch_bounds__(1024) k_moe_group(const int * __restrict__ ids, int ns, int K, int ne, int mg, int md, int gmax, int dmax,
         int * __restrict__ rtok, int * __restrict__ rexp, int * __restrict__ srow, int2 * __restrict__ igu, int2 * __restrict__ idn,
-        int * __restrict__ cnt) {
-    __shared__ int c[256], off[257], og[257], od[257];
+        int * __restrict__ cnt, bool xg, bool xd) {
+    __shared__ int c[256], off[257], og[257], od[257], e0;
     const int tid = threadIdx.x;
     for (int e = tid; e < ne; e += 1024) c[e] = 0;
     __syncthreads();
@@ -1488,9 +1491,11 @@ __global__ void __launch_bounds__(1024) k_moe_group(const int * __restrict__ ids
     __syncthreads();
     if (tid == 0) {
         int r = 0, g = 0, d = 0;
+        e0 = 0;
         for (int e = 0; e < ne; ++e) {
             off[e] = r; og[e] = g; od[e] = d;
             const int p = (c[e] + 7) & ~7;
+            if (r == 0 && p) e0 = e;
             r += p; g += (p + mg - 1) / mg; d += (p + md - 1) / md;
         }
         off[ne] = r; og[ne] = g; od[ne] = d;
@@ -1504,11 +1509,11 @@ __global__ void __launch_bounds__(1024) k_moe_group(const int * __restrict__ ids
         rtok[r] = 0; rexp[r] = lo;
     }
     for (int e = tid; e < ne; e += 1024) {
-        for (int r = off[e], k = og[e]; r < off[e + 1]; r += mg, ++k) igu[k] = make_int2(e | min(mg, off[e + 1] - r) << 16, r);
-        for (int r = off[e], k = od[e]; r < off[e + 1]; r += md, ++k) idn[k] = make_int2(e | min(md, off[e + 1] - r) << 16, r);
+        for (int r = off[e], k = og[e]; r < off[e + 1]; r += mg, ++k) igu[k] = make_int2(xg ? e : e | min(mg, off[e + 1] - r) << 16, r);
+        for (int r = off[e], k = od[e]; r < off[e + 1]; r += md, ++k) idn[k] = make_int2(xd ? e : e | min(md, off[e + 1] - r) << 16, r);
     }
-    for (int k = og[ne] + tid; k < gmax; k += 1024) igu[k] = make_int2(0, 0);
-    for (int k = od[ne] + tid; k < dmax; k += 1024) idn[k] = make_int2(0, 0);
+    for (int k = og[ne] + tid; k < gmax; k += 1024) igu[k] = make_int2(xg ? e0 : 0, 0);
+    for (int k = od[ne] + tid; k < dmax; k += 1024) idn[k] = make_int2(xd ? e0 : 0, 0);
     __syncthreads();
     for (int e = tid; e < ne; e += 1024) c[e] = off[e];   // c: the next free row of each expert
     __syncthreads();
@@ -1759,6 +1764,7 @@ Inkling::~Inkling() {
     for (auto & e : ev_) if (e) (void) hipEventDestroy(e);
     if (hst_) (void) hipHostFree(hst_);
     if (tkh_) (void) hipHostFree(tkh_);
+    gemm_.reset();   // before its stream
     if (st_) (void) hipStreamDestroy(st_);
 }
 
@@ -1901,6 +1907,50 @@ bool Inkling::mmq_dense(const DevMat & W, const void * xq, float * out) {
     return mv_mmq_items(W, dit_.as<int>() + (size_t) (nt_ - 1) * dit_sl_ * 2, (t8 + nc - 1) / nc, xq, W.L.K / QK8, out, W.L.N, st_);
 }
 
+size_t Inkling::gemm_need() const {
+    size_t g = 0; int64_t N = 0, K = 0;   // the largest group: q, gate, k and v of a window layer
+    for (int b = 0; b < c_.n_block; ++b) {
+        const std::string p = "blk." + std::to_string(b) + ".";
+        int64_t n = 0;
+        for (const char * s : {"attn_q.weight", "attn_gate.weight", "attn_k.weight", "attn_v.weight"}) n += M(p + s).L.N;
+        const V4Layout & q = M(p + "attn_q.weight").L, & o = M(p + "attn_output.weight").L;
+        g = std::max({g, (size_t) n * q.K * 2, (size_t) o.N * o.K * 2});
+        N = std::max({N, n, o.N}); K = std::max({K, q.K, o.K});
+    }
+    return 2 * g + (size_t) T_ * (N + K) * 2;
+}
+
+bool Inkling::gemm_chunk(int nt) {
+#ifdef G9_GFX900
+    static const bool on = !getenv("G9_INK_GEMM_PF") || atoi(getenv("G9_INK_GEMM_PF")) != 0;
+#else
+    static const bool on = getenv("G9_INK_GEMM_PF") && atoi(getenv("G9_INK_GEMM_PF")) != 0;   // not measured there
+#endif
+    static const int mn = getenv("G9_INK_GEMM_MIN") ? std::max(2, atoi(getenv("G9_INK_GEMM_MIN"))) : 32;
+    if (!on || bat_ || nt < mn) return false;
+    if (!gemm_tried_) {   // at the first chunk, not in the constructor: the free memory then counts what the caller made since
+        gemm_tried_ = true;
+        for (int b = 0; b < c_.n_block; ++b)
+            for (const char * s : {"attn_q.weight", "attn_gate.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight"}) {
+                const V4Layout & L = M("blk." + std::to_string(b) + "." + s).L;
+                if (!dq_supported(L.type) || L.K % 32) {
+                    fprintf(stderr, "inkling: prefill GEMMs off (blk.%d.%s: %s)\n", b, s, ggml_type_name(L.type));
+                    return false;
+                }
+            }
+        // DevBuf ends the process when the card is full: leave room for rocBLAS's kernels and workspace
+        constexpr size_t MB = 1u << 20, ROOM = 256 * MB;
+        const size_t need = gemm_need(), fr = device_free_bytes();
+        if (fr < need + ROOM) {
+            fprintf(stderr, "inkling: prefill GEMMs off (%zu MB + %zu MB of room, %zu MB free)\n", need / MB, ROOM / MB, fr / MB);
+            return false;
+        }
+        gemm_ = std::make_unique<Gemm>(st_);
+        fprintf(stderr, "inkling: prefill GEMMs on (chunks of %d+ tokens, %zu MB)\n", mn, need / MB);
+    }
+    return gemm_ != nullptr;
+}
+
 void Inkling::mvq(const DevMat & W, const float * x, const void * xq, float * out) {
     if (!W.quant()) { mv_f32(W, 0, x, W.L.K, out, W.L.N, nt_, st_); return; }
     if (mmq_dense(W, xq, out)) return;
@@ -2003,24 +2053,42 @@ void Inkling::moe(int blk, const float * x, const void * xq, float * out) {
         // its weights loaded and decoded once an item (the items kernel: once 8 rows). Measured (UD, 3 rotated rounds):
         // prefill 1.5K 369 -> 387 tok/s, 6.2K 372 -> 391 (16 rows an item; 32 even, 64 -11 %). G9_INK_MMQ=0: the items kernel.
         static const bool mmq = !getenv("G9_INK_MMQ") || atoi(getenv("G9_INK_MMQ")) != 0;
-        const int mg = mmq && items ? mv_mmq_cols(Wgu) : 0, md = mmq && items ? mv_mmq_cols(Wdn) : 0;
+        // gfx900: the packed 16-bit kernels (gemm.h mmqk_pk_items) where they take the matrix, also for the types mv_mmq_cols does not
+        // give Inkling (IQ3_S / IQ3_XXS with the half superblock of K 2304, IQ4_XS, IQ4_NL, K-quants). G9_MMQK_PK_IQ=0: none of them
+        static const bool pkq = !getenv("G9_MMQK_PK_IQ") || atoi(getenv("G9_MMQK_PK_IQ")) != 0;
+        const int pg = mmq && items && pkq ? mmqk_pk_cols(Wgu) : 0, pd = mmq && items && pkq ? mmqk_pk_cols(Wdn) : 0;
+        const int mg = pg ? pg : mmq && items ? mv_mmq_cols(Wgu) : 0, md = pd ? pd : mmq && items ? mv_mmq_cols(Wdn) : 0;
+        auto run_mmq = [&](const DevMat & W, bool pk, const int * it, int n, const void * y, int64_t ys, float * o, int64_t os) {
+            if (pk) mmqk_pk_items(W, it, n, y, ys, o, os, st_);
+            else mv_mmq_items(W, it, n, y, ys, o, os, st_);
+        };
         static bool mmq_said = false;
-        if ((mg || md) && !mmq_said) { mmq_said = true; fprintf(stderr, "inkling: MoE MMQ on (gate_up %d, down %d columns an item)\n", mg, md); }
-        // G9_INK_MOE_DEV (default 1): with MMQ for both matrices the rows and items are built on the device (k_moe_group)
-        // and the kernels launched for the most rows / items the chunk can have, the ones past the built counts returning:
-        // no ids readback and stream sync a layer (the GPU sat idle ~26 % of a 1.5K prefill). Same rows a token, same items.
-        static const bool mdev = (!getenv("G9_INK_MOE_DEV") || atoi(getenv("G9_INK_MOE_DEV")) != 0) && !getenv("G9_INK_MMQ_CHECK");
-        if (mdev && mg && md) {
+        if ((mg || md) && !mmq_said) {
+            mmq_said = true;
+            fprintf(stderr, "inkling: MoE MMQ on (gate_up %s %d%s, down %s %d%s columns an item)\n", ggml_type_name(Wgu.L.type), mg, pg ? " packed" : "",
+                    ggml_type_name(Wdn.L.type), md, pd ? " packed" : "");
+        }
+        // G9_INK_MOE_DEV: the rows and items are built on the device (k_moe_group) and the kernels launched for the most rows /
+        // items the chunk can have, the ones past the built counts returning: no ids readback and stream sync a layer (the GPU
+        // sat idle ~26 % of a 1.5K prefill). Same rows a token, same items. 2 (default): every layer; a matrix on the items
+        // kernel (the IQ1 / IQ2 / Q2_0 experts of the GSQ files) repeats its first item instead (~5 % more items at 1024
+        // tokens). 1: only layers with MMQ for both matrices. 0: the host build
+        static const int mdev = getenv("G9_INK_MMQ_CHECK") ? 0 : getenv("G9_INK_MOE_DEV") ? atoi(getenv("G9_INK_MOE_DEV")) : 2;
+        const int sg = mg ? mg : ng, sd = md ? md : nd;   // rows an item
+        if (items && (mdev >= 2 ? sg % 8 == 0 || 8 % sg == 0 : mdev == 1 && mg && md) && (sd % 8 == 0 || 8 % sd == 0)) {
             const int nz = std::min(c.n_expert, ns), nrmax = std::min(rows_max_, ns + 7 * nz);
-            const int gmax = std::min(nrmax / 8, (nrmax + mg - 1) / mg + nz), dmax = std::min(nrmax / 8, (nrmax + md - 1) / md + nz);
+            auto imax = [&](int s) { return std::min(nrmax / std::min(s, 8), (nrmax + s - 1) / s + nz); };
+            const int gmax = imax(sg), dmax = imax(sd);
             int * d = rows_.as<int>();
             int * rtok = d, * rexp = d + rows_max_, * srow = rexp + rows_max_, * igu = srow + ns, * idn = igu + 2 * rows_max_;
             int * cn = d + 6 * rows_max_ + T_ * K;
-            k_moe_group<<<1, 1024, 0, st_>>>(ids, ns, K, c.n_expert, mg, md, gmax, dmax, rtok, rexp, srow, (int2 *) igu, (int2 *) idn, cn);
+            k_moe_group<<<1, 1024, 0, st_>>>(ids, ns, K, c.n_expert, sg, sd, gmax, dmax, rtok, rexp, srow, (int2 *) igu, (int2 *) idn, cn, !mg, !md);
             k_gather<<<nrmax, 256, 0, st_>>>((const uint32_t *) xq, rtok, (int) (q8_bytes(E) / 4), (uint32_t *) yg_.p, cn);
-            mv_mmq_items(Wgu, igu, gmax, yg_.p, E / QK8, gu_.as<float>(), 2 * F, st_);
+            if (mg) run_mmq(Wgu, pg > 0, igu, gmax, yg_.p, E / QK8, gu_.as<float>(), 2 * F);
+            else mv_q8_items(Wgu, igu, gmax, yg_.p, E / QK8, gu_.as<float>(), 2 * F, st_);
             k_situ<<<dim3(nb(F), nrmax), 256, 0, st_>>>(gu_.as<float>(), F, rexp, sgu, c.situ_beta, c.situ_linear_beta, nullptr, (Q8B *) q8h_.p, cn);
-            mv_mmq_items(Wdn, idn, dmax, q8h_.p, F / QK8, dn_.as<float>(), E, st_);
+            if (md) run_mmq(Wdn, pd > 0, idn, dmax, q8h_.p, F / QK8, dn_.as<float>(), E);
+            else mv_q8_items(Wdn, idn, dmax, q8h_.p, F / QK8, dn_.as<float>(), E, st_);
             k_moe_sum<<<dim3(nb(E), T), 256, 0, st_>>>(dn_.as<float>(), K, E, ids, wts, sdn, srow, out);
             return;
         }
@@ -2075,7 +2143,7 @@ void Inkling::moe(int blk, const float * x, const void * xq, float * out) {
                     n_it, mdf, mr);
         };
         if (mg) {
-            mv_mmq_items(Wgu, igu, n_gu, yg_.p, E / QK8, gu_.as<float>(), 2 * F, st_);
+            run_mmq(Wgu, pg > 0, igu, n_gu, yg_.p, E / QK8, gu_.as<float>(), 2 * F);
             if (mmq_chk) mmq_check(Wgu, "gate_up", yg_.p, E / QK8, gu_.as<float>(), 2 * F, n_gu);
         }
         else if (items) mv_q8_items(Wgu, igu, n_gu, yg_.p, E / QK8, gu_.as<float>(), 2 * F, st_);
@@ -2084,7 +2152,7 @@ void Inkling::moe(int blk, const float * x, const void * xq, float * out) {
                 if (cnt[e]) mv_q8(Wgu, e, (const char *) yg_.p + (size_t) off[e] * nwe * 4, E / QK8, gu_.as<float>() + (size_t) off[e] * 2 * F, 2 * F, cnt[e], st_);
         k_situ<<<dim3(nb(F), nr), 256, 0, st_>>>(gu_.as<float>(), F, rexp, sgu, c.situ_beta, c.situ_linear_beta, nullptr, (Q8B *) q8h_.p);
         if (md) {
-            mv_mmq_items(Wdn, idn, n_dn, q8h_.p, F / QK8, dn_.as<float>(), E, st_);
+            run_mmq(Wdn, pd > 0, idn, n_dn, q8h_.p, F / QK8, dn_.as<float>(), E);
             if (mmq_chk) mmq_check(Wdn, "down", q8h_.p, F / QK8, dn_.as<float>(), E, n_dn);
         }
         else if (items) mv_q8_items(Wdn, idn, n_dn, q8h_.p, F / QK8, dn_.as<float>(), E, st_);
@@ -2211,7 +2279,15 @@ void Inkling::layer(int vi, const float * const * msgs) {
     const bool fq = fz || (bat_ && bquad);
     const bool qf = fq && quad && quadf && fp32_multi && E >= 1024;
     bool fdone = false;
-    if (fq && quad && mv_q8_quad(qW, qY, qO, st_, qf ? &J : nullptr, T)) fdone = qf;
+    if (gpf_) {   // prefill: matrices of one input in one fp16 GEMM
+        if (nr == 1) gemm_->run_multi(qW, 4, xq, E, qO, T);
+        else {
+            gemm_->run_multi(qW, 2, xq, E, qO, T);
+            gemm_->run(*qW[2], xk, E, qO[2], CK, T);
+            gemm_->run(*qW[3], xv, E, qO[3], CK, T);
+        }
+    }
+    else if (fq && quad && mv_q8_quad(qW, qY, qO, st_, qf ? &J : nullptr, T)) fdone = qf;
     else {
         if (!(fz && mv_q8_pair(M(p + "attn_q.weight"), qq, q, M(p + "attn_gate.weight"), qq, gate_.as<float>(), st_))) {
             mvq(M(p + "attn_q.weight"), xq, qq, q);
@@ -2331,6 +2407,7 @@ void Inkling::layer(int vi, const float * const * msgs) {
                                         aq ? (Q8B *) q8_.p : nullptr, att_smin_, apart_.as<float>(), (unsigned *) acnt_.p, nullptr, 0, 0, 0);
     }
     if (aq) mv_q8(Wo, 0, q8_.p, Wo.L.K / QK8, ao_.as<float>(), Wo.L.N, 1, st_);
+    else if (gpf_) gemm_->run(Wo, att_.as<float>(), Wo.L.K, ao_.as<float>(), Wo.L.N, T);
     else mvx(Wo, att_.as<float>(), ao_.as<float>());
     // post conv + residual: a block's first layer restarts the stream (its input joins the blocks)
     const bool restart = b % c.attn_res_block == 0;
@@ -2537,6 +2614,8 @@ void Inkling::run(const float * in, int nt, bool all) {
     const InklingConfig & c = c_;
     const int E = c.n_embd;
     nt_ = nt; all_ = all;
+    gpf_ = gemm_chunk(nt);
+    if (gpf_) gemm_->begin();
     pool_n_ = 0;
     float * h0 = pool_new();
     k_rms<<<nt, 256, 0, st_>>>(in, V("token_embd_norm.weight"), h0, E, c.eps);
