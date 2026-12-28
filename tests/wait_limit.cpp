@@ -10,14 +10,22 @@
 static unsigned long long t_clock, t_step, t_polls, t_finish_at;   // the clock moves t_step a read; the counter is ready at poll t_finish_at
 struct { unsigned x; } blockIdx{7};
 static unsigned t_pkt[4] = {0, 256, 0, 84 * 256};
-static const void * __builtin_amdgcn_dispatch_ptr() { return t_pkt; }
+static const void * g9_mock_dispatch_ptr() { return t_pkt; }
 static unsigned long long wall_clock64() { return t_clock += t_step; }
-static void __builtin_amdgcn_s_sleep(int) {}
+static void g9_mock_s_sleep(int) {}
 static unsigned atomicCAS(unsigned * p, unsigned a, unsigned b) { const unsigned o = *p; if (o == a) *p = b; return o; }
-static void __hip_atomic_store(int * p, int v, int, int) { *p = v; }
-static unsigned __hip_atomic_load(unsigned * p, int, int) { return *p; }
-static unsigned long long __hip_atomic_load(unsigned long long * p, int, int) { return ++t_polls >= t_finish_at ? *p + 1 : *p; }
+static void g9_mock_atomic_store(int * p, int v, int, int) { *p = v; }
+static unsigned g9_mock_atomic_load(unsigned * p, int, int) { return *p; }
+static unsigned long long g9_mock_atomic_load(unsigned long long * p, int, int) { return ++t_polls >= t_finish_at ? *p + 1 : *p; }
+#define __builtin_amdgcn_dispatch_ptr g9_mock_dispatch_ptr
+#define __builtin_amdgcn_s_sleep g9_mock_s_sleep
+#define __hip_atomic_store g9_mock_atomic_store
+#define __hip_atomic_load g9_mock_atomic_load
 #include "wait_limit.h"
+#undef __builtin_amdgcn_dispatch_ptr
+#undef __builtin_amdgcn_s_sleep
+#undef __hip_atomic_store
+#undef __hip_atomic_load
 
 static int bad = 0;
 #define CHECK(x) do { if (!(x)) { ++bad; printf("FAIL line %d: %s\n", __LINE__, #x); } } while (0)

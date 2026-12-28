@@ -16,7 +16,7 @@ Checking in on overlap and coordination for 2.2.4:
 2. **Opening B1 — Muse Glimmer tool & JSON schema grammars + thinking budgets:** Now that #98, #102, `parallel_tool_calls`, and `G9_STRICT_TOOLS` are all in `main`, I've rebased B1 onto `v2.2.3` (`e4f59b6`), wired it into #102's multi-slot loop, and verified all CPU chat/API/grammar tests. This addresses the `#24` note that Muse Glimmer doesn't yet enforce `response_format` or `tool_choice: required`. Let me know if it touches anything in your strict JSON pre-stream rejection work for 2.2.4.
 3. **Opening B2 (Draft PR, off by default) — `k_gl_attn_v2`:** Packed fp16 decode/verify attention for long contexts (`G9_GL_ATTN_V2=1`), rebased onto `v2.2.3` with `forward_multi` fallback preserved. Keeping it as a Draft PR because my +22.6 % figure at 60K / 16 cols is from MI25s (`gfx900`) only, and `#108` / `#109` touch the same attention area in `glimmer.hip`.
 4. **NemoChonk (#112) & SpillMoe (#116):** Not opening a competing NemoChonk PR. Once `#112` settles, I'd be happy to coordinate with @akashskypatel and @glock2how on adding two-card row split (`G9_RSPLIT=0,1`) and comparing notes on our elastic HBM2/GTT `exp_cache` vs SpillMoe.
-5. **Physical 16 GB testing:** Happy to run `ruby plan` / `ruby configure` memory checks and 16 GB multi-card configs on my physical 16 GB cards as 2.2.4 comes together.
+5. **#117 audit items & physical 16 GB testing:** Happy to pick up the Glimmer items in #117 (`E05` earliest stop string, `E08` Glimmer thinking defaults, `E01` nonstreaming disconnect, `E14` checkpoint budget) with regression tests once B1 settles, and to run `ruby plan` / `ruby configure` memory checks on physical 16 GB cards as 2.2.4 comes together.
 
 <!-- END 1 -->
 
@@ -65,12 +65,14 @@ Closes the `#24` gap where Muse Glimmer 1.5 had no tool-call or JSON-schema gram
   - Handles thinking-budget close-out (`close_think`) in both single-slot and batched loops, feeding the wrap-up tokens through `m.prefill(v)` (with active-slot DFlash-2 tap ingestion) and releasing the GPU lock before streaming to slow clients.
 - **`G9_STRICT_TOOLS=1` & `parallel_tool_calls` (`tools/g9-server.cpp`, `docs/strict-tools.md`):** Probes compiled tool grammars on Glimmer just like Qwen (falling back cleanly when `G9_TOOL_GRAMMAR=0` or compilation fails) and runs `strict.verify()` on final calls. Note: ATEM string parameters are unconstrained free text in GBNF and tools with >6 required parameters do not track the full required set in GBNF, so `strict.verify()` remains the hard final gate.
 
-### Verification (CPU / WSL `g++ 13.3.0`; GPU multi-slot smoke test pending)
-- `test_glimmer_chat`: **230 / 230 PASS** (0 warnings with `-Wall -Wextra`)
-- `test_glimmer_api`: **81 / 81 PASS** (100 tools: 202 KB grammar in 2.2 ms, parsed & run in 5.3 ms; 38 budget closes, 8 grammar fallbacks, 50 free / 43 tools / 33 required / 48 JSON)
-- `g9-api-test`: **436 / 436 PASS** (including strict-tool and compaction checks)
-- `test_draftlen`, `test_turn`, `g9-read-cuts-test`, `g9-release-units`: **all PASS**
-- Full `tools/g9-server.cpp` + `tools/g9-server-glimmer.inc` syntax check (`g++ -std=c++17 -O2 -fsyntax-only -Wall` with HIP stubs): **0 errors, 0 warnings**
+### Verification (ROCm 6.3.4 `gfx906` compile + CPU tests + dual-MI25 GPU parity)
+- **Real ROCm 6.3.4 `gfx906` build (`clang++`):** `g9-server.cpp.o` and `glimmer_chat.cpp.o` compiled cleanly with 0 errors and 0 new warnings.
+- **CPU unit tests (ROCm `clang++` & WSL `g++ 13.3.0`):**
+  - `test_glimmer_chat`: **230 / 230 PASS**
+  - `test_glimmer_api`: **81 / 81 PASS** (100 tools: 202 KB grammar in 2.2 ms, parsed & run in 5.3 ms; 38 budget closes, 8 grammar fallbacks, 50 free / 43 tools / 33 required / 48 JSON)
+  - `g9-api-test`: **436 / 436 PASS** (including strict-tool and compaction checks)
+  - `test_draftlen`, `test_turn`, `g9-read-cuts-test`, `g9-release-units`: **all PASS**
+- **Live GPU multi-slot parity (physical 2×16 GB MI25 `gfx900`, `G9_TSPLIT=0,1`, 75 W cap, `Muse-Glimmer-1.5-30B-UD-Q4_K_XL` + `dflash-Q4_K_M`, `--slots 1` vs `--slots 4`):** All 4 concurrent requests (`tool_choice: required`, `json_schema`, `reasoning_budget_tokens: 32`, `plain_greedy`) completed with 0 errors, valid tool call / JSON / wrapped thinking budget, and **bit-identical parity vs `--slots 1`** (tested on our `gfx900` fork carrying the same grammar/reply engine; MI50 `gfx906` GPU run pending).
 
 <!-- END 4 -->
 
@@ -95,10 +97,10 @@ Adds an opt-in packed-fp16 decode/verify attention kernel (`k_gl_attn_v2`, enabl
 - **`multi_exact()`:** Returns `mv_exact() && !attn_v2_`, so `g9-server --slots N` with `G9_GL_ATTN_V2=1` runs slots in turn with consistent `k_gl_attn_v2` logits.
 - **`#103` pipeline helper instances:** Fallback warning is gated with `&& !part_ly_` to avoid duplicate log lines.
 
-### Verification (CPU / WSL `g++ 13.3.0`; no MI50 GPU run yet)
+### Verification (ROCm 6.3.4 `gfx906` compile + CPU tests; no MI50 GPU run yet)
+- **Real ROCm 6.3.4 `gfx906` HIP build (`clang++`):** `src/models/muse-glimmer/glimmer.hip.o` compiled cleanly for `gfx906` with 0 errors and 0 new warnings.
 - `tests/read-cuts.cpp`: PASS
 - `tests/test_draftlen.cpp`: 27/27 PASS
-- `src/models/muse-glimmer/glimmer.h` syntax check (`-Wall -Wextra`): PASS
 - Standalone `gl_ch2` / `gl_lo` / `gl_cap2` chunking & bounds sweep (`1,728` cases across `nch2 ∈ {4..256}`, `swa ∈ {0, 512}`, `nt ∈ {1..64}`, `p0` up to `131000`): PASS
 
 <!-- END 5 -->

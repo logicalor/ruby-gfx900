@@ -19,6 +19,7 @@ Plan for our contributions to `G0ldd1/ruby-gfx906` following the `v2.2.3` releas
    - `@randomdreft`: `#107` (Glimmer cross-slot prefix sharing `G9_GL_PREFIX_SHARE`).
    - `@akashskypatel`: `#108` (Glimmer quantized KV), `#109` (Glimmer HIP decode/verify graphs), `#110` (compact DFlash-2), `#111` (Cascade-3 30B-A3B), `#112` (NemoChonk single-card runtime + MTP + Jinja fix), `#113` (GGUF scanner + KLD/qual tests), `#114` (device cap guard, skinny GEMM, Q2_0, DFlashMuse).
    - `@aberthondeleo`: `#65` (launch args in VRAM / code prefetch — splitting into two PRs).
+   - `@pescheck-bram`: `#119` / `#118` (18 Qwen4 speed commits: `gfx906` prompt/QSA/GDN kernels + `g9-server` follow-up latency `G9_ARCH_TAIL`, `G9_INPUT_QUICK`, `G9_SYS_CACHE`, `G9_TOK_CACHE`). Watch the arch-agnostic server & QSA/MoE-glue commits for future porting to `gfx900-mi25`.
    - `@glock2how`: Discussion `#116` (SpillMoe hybrid GPU/CPU MoE offloader + native IQ kernels).
 4. **Always state MI25 (`gfx900`) hardware provenance** on every measurement. Any new kernel not yet run on an MI50 (`gfx906`) goes up as a **Draft PR** and **off by default**.
 
@@ -52,10 +53,17 @@ Plan for our contributions to `G0ldd1/ruby-gfx906` following the `v2.2.3` releas
 - **Why Draft & off by default:** Measured +22.6% at 60K context / 16 columns on MI25s only; not yet run on an MI50.
 - **Action:** Rebase onto `v2.2.3`, open as a **Draft PR**, explicitly flag MI25-only numbers and potential overlap in `glimmer.hip` with `#108` (quantized KV) and `#109` (multi-column verify). Offer to drop or adapt it if `#108`/`#109` supersede the fp16 decode/verify attention path.
 
-### 4. Hold `pr/row-abort-diag-and-test` (`#57`) pending `@iskyun`'s `v2.2.3` test
+### 4. Drop `pr/row-abort-diag-and-test` (`#57` is now CLOSED)
 
-- **Why hold:** `@G0ldd1` replied on `#57` that `v2.2.3` already implements card-named timeout errors, clears both cards in `drop_n()`, and extends the disconnect test (20/20 passed at 131K ctx).
-- **Action:** Do not open `pr/row-abort-diag-and-test` as-is (it conflicts on `qwen35.h` and `tsplit.inc` and duplicates `a83088b`). Wait for `@iskyun` to retest `v2.2.3`; if it still hangs, rebase only the missing default-prompt-path / multi-length regression test cases onto `v2.2.3` and help analyze `@iskyun`'s diagnostic runs.
+- **Resolved:** On 2026-12-28, `@iskyun` tested `v2.2.3` with 57 disconnect checks (including 20/20 `row_abort.py --same` on the default prompt path) and confirmed the hang is gone; `@G0ldd1` closed `#57`.
+- **Action:** Retire `pr/row-abort-diag-and-test`. No PR needed.
+
+### 5. Claim 2–3 high-fit items from **Issue #117** (`Ruby 2.2.3 audit`)
+
+On 2026-12-28 `@G0ldd1` opened **#117** listing 15 offline-reproduced bugs, 19 source-review engine items (`E01`–`E19`), and 8 shared optimisations (`O1`–`O8`), explicitly asking contributors to **comment first before working on an item** and include a failing-before / passing-after regression test. The highest-fit items for us (especially on Glimmer, where we own the renderer/server code):
+- **`E05`** (earliest stop string in Flint & Glimmer) and **`E08`** (Glimmer thinking defaults vs server `--chat-template-kwargs`) — directly adjacent to B1; claim after/alongside B1 with CPU regression tests.
+- **`E01`** (nonstreaming client disconnect during decode on single-slot Inkling/Flint/Glimmer) and **`E14`** (Glimmer device checkpoint VRAM budget).
+- **`E11`** (reject `--cards` + `G9_RSPLIT` early) and **`E10`** (check both cards on Qwen3.8 tensor split).
 
 ---
 
