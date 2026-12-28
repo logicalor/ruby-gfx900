@@ -20,6 +20,7 @@ Plan for our contributions to `G0ldd1/ruby-gfx906` following the `v2.2.3` releas
    - `@akashskypatel`: `#108` (Glimmer quantized KV), `#109` (Glimmer HIP decode/verify graphs), `#110` (compact DFlash-2), `#111` (Cascade-3 30B-A3B), `#112` (NemoChonk single-card runtime + MTP + Jinja fix), `#113` (GGUF scanner + KLD/qual tests), `#114` (device cap guard, skinny GEMM, Q2_0, DFlashMuse).
    - `@aberthondeleo`: `#65` (launch args in VRAM / code prefetch — splitting into two PRs).
    - `@pescheck-bram`: `#119` / `#118` (18 Qwen4 speed commits: `gfx906` prompt/QSA/GDN kernels + `g9-server` follow-up latency `G9_ARCH_TAIL`, `G9_INPUT_QUICK`, `G9_SYS_CACHE`, `G9_TOK_CACHE`). Watch the arch-agnostic server & QSA/MoE-glue commits for future porting to `gfx900-mi25`.
+   - `@urani-dev`: two upcoming 2.2.3-rebased PRs announced in `#86` (row-split `k_ffn5` scalar-load input vector +3.1% decode; event-counting layer-split keep-warm `#47`). Watch the row-split scalar-load idea for dual-MI25.
    - `@glock2how`: Discussion `#116` (SpillMoe hybrid GPU/CPU MoE offloader + native IQ kernels).
 4. **Always state MI25 (`gfx900`) hardware provenance** on every measurement. Any new kernel not yet run on an MI50 (`gfx906`) goes up as a **Draft PR** and **off by default**.
 
@@ -49,9 +50,9 @@ Plan for our contributions to `G0ldd1/ruby-gfx906` following the `v2.2.3` releas
 
 ### 3. Open Draft PR **B2**: `k_gl_attn_v2` packed fp16 long-context attention (`G9_GL_ATTN_V2=1`, off by default)
 
-- **Current state:** Local branch `pr/glimmer-attn-v2` (`e6a25b4`, 4 files, +260/-3 lines). Merge simulation against `v2.2.3` shows only a single small conflict in `src/models/muse-glimmer/glimmer.hip`.
-- **Why Draft & off by default:** Measured +22.6% at 60K context / 16 columns on MI25s only; not yet run on an MI50.
-- **Action:** Rebase onto `v2.2.3`, open as a **Draft PR**, explicitly flag MI25-only numbers and potential overlap in `glimmer.hip` with `#108` (quantized KV) and `#109` (multi-column verify). Offer to drop or adapt it if `#108`/`#109` supersede the fp16 decode/verify attention path.
+- **Current state:** Rebased onto `v2.2.3` (`e4f59b6`) at `79a6ad1` (4 files, +266/-7 lines), compiled cleanly for `gfx906` with ROCm 6.3.4 `clang++`, and pushed to `origin/pr/glimmer-attn-v2`.
+- **MI50 validation from `@randomdreft` (#86, 2026-12-28):** Already tested `k_gl_attn_v2` on 2×32 GB MI50s (`G9_TSPLIT=0,1`, 225 W, 56K cached prefix) — **+10% plain decode** (`55.5 → 61.2 tok/s`), **+10–20% with DFlash-2 + `#101`** (`75.9 → 83.3–90.8 tok/s`), **+7% 4-chat batched** (`146.0/142.1 → 156.3/151.7 tok/s`), `--check-n` 0/24, `--check-multi 4` 0/368, `--check-pf` KLD `0.00078` / 98.8% PASS. He offered to contribute two follow-up commits onto our Draft PR (`forward_multi` form + `v_fma_mix_f32` on `gfx906`) and re-run benchmarks.
+- **Action:** Open as Draft PR now so `@randomdreft` can push/send his `forward_multi` + `v_fma_mix_f32` commits on top, run `g9-kld` vs llama.cpp with `G9_GL_ATTN_V2=1`, and flag overlap with `#108`/`#109`.
 
 ### 4. Drop `pr/row-abort-diag-and-test` (`#57` is now CLOSED)
 

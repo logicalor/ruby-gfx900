@@ -87,9 +87,10 @@ Closes the `#24` gap where Muse Glimmer 1.5 had no tool-call or JSON-schema gram
 
 Adds an opt-in packed-fp16 decode/verify attention kernel (`k_gl_attn_v2`, enabled with `G9_GL_ATTN_V2=1`, **off by default**) for Muse Glimmer 1.5 long contexts.
 
-**Keeping as Draft until measured on an MI50 (`gfx906`):**
-- All measurements so far are from physical 16 GB MI25s (`gfx900`): +22.6 % on 60K context with 16 columns.
-- This touches `src/models/muse-glimmer/glimmer.hip` in the same attention path as `#108` (quantized KV) and `#109` (HIP decode/verify graphs / multi-column verify); happy to drop or adapt if `#108`/`#109` supersede the fp16 decode/verify path.
+**Keeping as Draft while folding in @randomdreft's `forward_multi` + `gfx906` `v_fma_mix_f32` commits and `g9-kld` gate:**
+- My initial measurements were from physical 16 GB MI25s (`gfx900`): +22.6 % on 60K context with 16 columns.
+- @randomdreft independently tested this kernel from my fork on 2×32 GB MI50s (`G9_TSPLIT=0,1`, 225 W, 56K cached prefix, `UD-Q4_K_XL`, details in #86): **+10 %** plain decode (55.5 → 61.2 tok/s), **+10–20 %** with DFlash-2 + #101 (75.9 → 83.3 / 90.8 tok/s), and **+7 %** on 4 concurrent chats with his `forward_multi` form; `--check-n` 0/24, `--check-multi 4` 0/368, `--check-pf` KLD 0.00078 / 98.8 % pass.
+- This touches `src/models/muse-glimmer/glimmer.hip` in the same attention path as `#108` (quantized KV) and `#109` (HIP decode/verify graphs / multi-column verify); happy to coordinate or adapt as those land.
 
 ### Scope & `v2.2.3` (`#102` / `#103`) compatibility
 - **`G9_GL_ATTN_V2=0` (default):** 100 % untouched code path across `dec_nch`, `attn_dec`, `part_`, `k_gl_comb`, and `multi_exact()`.
@@ -104,3 +105,19 @@ Adds an opt-in packed-fp16 decode/verify attention kernel (`k_gl_attn_v2`, enabl
 - Standalone `gl_ch2` / `gl_lo` / `gl_cap2` chunking & bounds sweep (`1,728` cases across `nch2 ∈ {4..256}`, `swa ∈ {0, 512}`, `nt ∈ {1..64}`, `p0` up to `131000`): PASS
 
 <!-- END 5 -->
+
+---
+
+## Draft 6: reply to @randomdreft in Discussion #86
+
+<!-- BEGIN 6 -->
+
+@randomdreft Thanks so much for testing `k_gl_attn_v2` on your MI50s — +10 % plain decode, +10–20 % with DFlash-2 + #101, and +7 % with four chats at 56K is a great confirmation!
+
+I just pushed the `v2.2.3`-rebased Draft PR (`pr/glimmer-attn-v2`, `79a6ad1`, real ROCm 6.3.4 `gfx906` compile verified): <PASTE B2 DRAFT PR LINK>. Right now it guards `forward_multi` (`!multi_`) and sets `multi_exact() = mv_exact() && !attn_v2_` so `--slots N` stays safe until your batched path is added.
+
+Yes please — would love to take both your `forward_multi` form and the `gfx906` `v_fma_mix_f32` commit on top of the Draft PR (with your authorship kept). I can also run `g9-kld` against llama.cpp with `G9_GL_ATTN_V2=1` on my MI25s for a quick sanity check, and once your commits are in and MI50-measured + KLD-checked we can mark it ready for review.
+
+Also opening B1 (Glimmer tool & JSON schema grammars + thinking budgets, rebased onto `v2.2.3` with `#102` multi-slot support) right alongside it: <PASTE B1 PR LINK>.
+
+<!-- END 6 -->
