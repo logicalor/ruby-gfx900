@@ -98,8 +98,11 @@ Adds an opt-in packed-fp16 decode/verify attention kernel (`k_gl_attn_v2`, enabl
 - **`multi_exact()`:** Returns `mv_exact() && !attn_v2_`, so `g9-server --slots N` with `G9_GL_ATTN_V2=1` runs slots in turn with consistent `k_gl_attn_v2` logits.
 - **`#103` pipeline helper instances:** Fallback warning is gated with `&& !part_ly_` to avoid duplicate log lines.
 
-### Verification (ROCm 6.3.4 `gfx906` compile + CPU tests; no MI50 GPU run yet)
+### Verification (ROCm 6.3.4 `gfx906` compile + CPU tests + dual-MI25 `g9-kld` vs llama.cpp)
 - **Real ROCm 6.3.4 `gfx906` HIP build (`clang++`):** `src/models/muse-glimmer/glimmer.hip.o` compiled cleanly for `gfx906` with 0 errors and 0 new warnings.
+- **`g9-kld` decode vs llama.cpp (`Muse-Glimmer-1.5-30B-UD-Q4_K_XL`, `wiki.test.raw`, 4×512 = 1,020 scored positions, dual 16 GB MI25 `gfx900`, `G9_TSPLIT=0,1`, 75 W cap):**
+  - `G9_GL_ATTN_V2=0`: mean KLD `0.000013 ± 0.000001`, median `0.000004`, max `0.000307`, same top-1 **99.902 %** (1019/1020), PPL `6.2136` vs `6.1898`; `--check-n`: 0 of 176 columns differ (`max |diff| 0`, hash `c2706e1a9913ca33`).
+  - `G9_GL_ATTN_V2=1`: mean KLD `0.000022 ± 0.000002`, median `0.000006`, max `0.000882`, same top-1 **99.902 %** (1019/1020), PPL `6.2127` vs `6.1898`; `--check-n`: 0 of 176 columns differ (`max |diff| 0`, hash `a014d4bdb51dd534`) — **KLD GATE PASS** (note: `n_ctx=512` exercises the kernel on every decode step, though a longer-context KLD check on MI50 is still worth running before making it default).
 - `tests/read-cuts.cpp`: PASS
 - `tests/test_draftlen.cpp`: 27/27 PASS
 - Standalone `gl_ch2` / `gl_lo` / `gl_cap2` chunking & bounds sweep (`1,728` cases across `nch2 ∈ {4..256}`, `swa ∈ {0, 512}`, `nt ∈ {1..64}`, `p0` up to `131000`): PASS
@@ -116,7 +119,13 @@ Adds an opt-in packed-fp16 decode/verify attention kernel (`k_gl_attn_v2`, enabl
 
 I just pushed the `v2.2.3`-rebased Draft PR (`pr/glimmer-attn-v2`, `79a6ad1`, real ROCm 6.3.4 `gfx906` compile verified): <PASTE B2 DRAFT PR LINK>. Right now it guards `forward_multi` (`!multi_`) and sets `multi_exact() = mv_exact() && !attn_v2_` so `--slots N` stays safe until your batched path is added.
 
-Yes please — would love to take both your `forward_multi` form and the `gfx906` `v_fma_mix_f32` commit on top of the Draft PR (with your authorship kept). I can also run `g9-kld` against llama.cpp with `G9_GL_ATTN_V2=1` on my MI25s for a quick sanity check, and once your commits are in and MI50-measured + KLD-checked we can mark it ready for review.
+Yes please — would love to take both your `forward_multi` form and the `gfx906` `v_fma_mix_f32` commit on top of the Draft PR (with your authorship kept).
+
+Just ran `g9-kld` decode vs `llama.cpp` on my dual 16 GB MI25s (`G9_TSPLIT=0,1`, `UD-Q4_K_XL`, `wiki.test.raw`, 4×512 = 1,020 scored positions, 75 W cap):
+- `G9_GL_ATTN_V2=0`: mean KLD `0.000013` (max `0.000307`), same top-1 **99.902 %**, PPL `6.2136` vs `6.1898`; `--check-n`: 0/176 differ (`max |diff| 0`).
+- `G9_GL_ATTN_V2=1`: mean KLD `0.000022` (max `0.000882`), same top-1 **99.902 %**, PPL `6.2127` vs `6.1898`; `--check-n`: 0/176 differ (`max |diff| 0`).
+
+Once your commits are in and MI50-measured + KLD-checked we can mark it ready for review.
 
 Also opening B1 (Glimmer tool & JSON schema grammars + thinking budgets, rebased onto `v2.2.3` with `#102` multi-slot support) right alongside it: <PASTE B1 PR LINK>.
 
