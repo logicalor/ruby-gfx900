@@ -7,6 +7,7 @@
 
 #pragma once
 #include "mv_common.cuh"
+#include "iq3_items_math.h"
 
 namespace g9 {
 
@@ -60,8 +61,7 @@ template <> struct Fast<GGML_TYPE_IQ3_XXS> {
                 sumi = g9_sdot4(apply_sgn(g2, s8 >> 4), YQ(ib, 2 * l + 1), sumi, false);
             }
             const int ls = aux >> 28;
-            sumi = (ls * sumi + sumi / 2) / 2;
-            s += dw * YD(ib) * sumi;
+            s += iq3_items_term<true>(dw, YD(ib), ls, sumi);
         }
         return s;
     }
@@ -90,8 +90,8 @@ template <> struct Fast<GGML_TYPE_IQ3_S> {
                 sumi = g9_sdot4(apply_sgn(lds[i1], sp & 15), YQ(ib, 2 * l), sumi, false);
                 sumi = g9_sdot4(apply_sgn(lds[i2], sp >> 4), YQ(ib, 2 * l + 1), sumi, false);
             }
-            sumi *= 1 + 2 * ((rd8(BO + 106 + ib / 2) >> (4 * (ib & 1))) & 0x0F);
-            s += dw * YD(ib) * sumi;
+            const int ls = (rd8(BO + 106 + ib / 2) >> (4 * (ib & 1))) & 0x0F;
+            s += iq3_items_term<false>(dw, YD(ib), ls, sumi);
         }
         return s;
     }

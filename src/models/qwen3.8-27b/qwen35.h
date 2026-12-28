@@ -209,7 +209,7 @@ public:
     bool can_verify_batch(int S, int C) const;
     void verify_batch(const int * slots, int S, const int32_t * toks, int C);
     void commit_col(int s, int col, int a);
-    void drop_n() { last_n_ = 0; }         // after an error between forward_n and commit: forget the forward_n
+    void drop_n();                         // after an error between forward_n and commit: forget the forward_n, on all ranks
     const float * prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits = nullptr);
     // an image: n = nx * ny embedding rows (host, n_embd floats each, row-major over the grid) at KV rows n_past ..
     // n_past + n - 1, M-RoPE positions (p, p + row, p + col, 0) with p = n_past + pos_off; then pos_off += max(nx, ny)

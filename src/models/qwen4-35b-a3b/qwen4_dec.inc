@@ -414,12 +414,12 @@ __global__ void __launch_bounds__(256) k_q4_hcf(const uint8_t * __restrict__ Wd,
             for (int j = 0; j < Q4_RK / 64; ++j) q8v4_load(base + (size_t) j * 17 * 256, lane, wu[j]);
         }
         if (tid == 0)
-            while (__hip_atomic_load(&g9_hcf_arrive[gridDim.x], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < target) __builtin_amdgcn_s_sleep(1);
+            wait_ge(&g9_hcf_arrive[gridDim.x], target, WAIT_HCF);
     }
 #else
     if (tid == 0) {
         const unsigned long long a = atomicAdd(&g9_hcf_arrive[gridDim.x], 1ull), G = gridDim.x, target = (a / G + 1) * G;
-        while (__hip_atomic_load(&g9_hcf_arrive[gridDim.x], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < target) __builtin_amdgcn_s_sleep(1);
+        wait_ge(&g9_hcf_arrive[gridDim.x], target, WAIT_HCF);
     }
 #endif
     __syncthreads();

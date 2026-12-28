@@ -11,11 +11,12 @@
 namespace rs {
 constexpr int RS_G = 64;   // blocks of k_ffn and k_ffm, every CU of an MI25 (one number: both count on the same barrier)
 constexpr int BT = 512, NE = 256, KX = 8, FF = 512, FS = TS_FS;
+enum { RS_TAG = 2 };
 struct FfnArgs {
     const float * Wr, * ws; const uint8_t * Wg, * Wu, * Wd, * Sg, * Su, * Sd;
     size_t gm, gr, dm, dr, sgr, sdr;        // matrix and row-group bytes: gate / up, down, shared gate, shared down
     const float * x; const block_q8_1 * y; float * lg; int * ids; float * wts, * sg; block_q8_1 * hq, * shq; float * out;
-    unsigned * bar; int card, two;          // two: rows split over 2 cards
+    unsigned * bar; int card, two;          // two: rows split over 2 cards; bit 1 (RS_TAG): xswap's data carries the exchange number
     int dcol;                               // G9_RS_FFN_COL: the routed down cut by columns (this card's 256 channels, all rows)
     int ord;                                // G9_RS_ORD: more than one column, repeats of an expert side by side, plain loads
     int * mine; const int * other; int * fm; const int * fo; int * err; unsigned long long lim; float scale;
@@ -45,7 +46,35 @@ __device__ __forceinline__ void gbar(const FfnArgs & A, unsigned gen) {
     __builtin_amdgcn_buffer_wbinvl1();
 }
 // this block's n ints at src (LDS) to the other card's block with the same index, and its ints back into src
+// RS_TAG (G9_RS_TAG, a bit of A.two, so the kernels' arguments stay as they were): three ints and seq in one 16-byte store,
+// so the data is its own flag: the reader takes a group once its fourth int is seq. One trip over the bus an exchange, not
+// two (the flag, then the data). With RS_G = 64 blocks and (1 << 17) ints a slot, each block owns 2048 ints (up to 512 groups
+// = 1536 ints payload, comfortably above MR * 64 = 896).
+typedef int xs_i4 __attribute__((ext_vector_type(4)));
 __device__ __forceinline__ void xswap(const FfnArgs & A, int * src, int n, int cap, int seq, int sp = -1) {
+    if (A.two & RS_TAG) {
+        const int b = blockIdx.x, base = (seq & 1) * (1 << 17) + b * 2048, g = threadIdx.x, ng = (n + 2) / 3;
+        if (g < ng) {
+            xs_i4 v = {src[3 * g], 3 * g + 1 < n ? src[3 * g + 1] : 0, 3 * g + 2 < n ? src[3 * g + 2] : 0, seq};
+            *(volatile xs_i4 *) (A.mine + base + 4 * g) = v;
+        }
+        __syncthreads();   // src is read
+        if (g < ng) {
+            const volatile xs_i4 * p = (const volatile xs_i4 *) (A.other + base + 4 * g);
+            const unsigned long long t0 = wall_clock64();
+            xs_i4 v = *p;
+            while (v.w != seq) {
+                if (wall_clock64() - t0 > A.lim) { atomicAdd(A.err, 1); break; }
+                v = *p;
+            }
+            if (A.ts && sp >= 0 && g == 0) A.ts[b * 16 + sp] += wall_clock64() - t0;
+            src[3 * g] = v.x;
+            if (3 * g + 1 < n) src[3 * g + 1] = v.y;
+            if (3 * g + 2 < n) src[3 * g + 2] = v.z;
+        }
+        __syncthreads();
+        return;
+    }
     const int b = blockIdx.x, o = (seq & 1) * (1 << 17) + b * cap;
     for (int i = threadIdx.x; i < n; i += BT) A.mine[o + i] = src[i];
     __threadfence_system(); __syncthreads();
@@ -64,6 +93,7 @@ __device__ __forceinline__ void xswap(const FfnArgs & A, int * src, int n, int c
 }
 constexpr int CM = 24;   // most columns (Qwen35::NMAX)
 constexpr int MR = 14;   // most rounds (items a block) of a phase
+static_assert(RS_G * 2048 <= (1 << 17) && (MR * 64 + 2) / 3 * 4 <= 2048 && (MR * 64 + 2) / 3 <= BT, "xswap: the tagged form");
 
 // v4_words, or with tl plain loads that stay in L2 (more than one column: the items of an expert that several columns
 // picked run side by side, so the later reads of its words hit L2 instead of HBM)
@@ -1275,8 +1305,11 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
     A.ids = msel_.as<int>(); A.wts = (float *) (A.ids + (size_t) mnb_ * K); A.sg = A.wts + (size_t) mnb_ * K;
     A.hq = (block_q8_1 *) mhq_.p; A.shq = (block_q8_1 *) q8b_.p; A.out = t_.as<float>();
     A.bar = rs_bar_.as<unsigned>(); A.card = r; A.two = 1;
-    A.mine = C.rb[r][r]; A.other = C.rb[r][r ^ 1]; A.fm = C.rf[r][r]; A.fo = C.rf[r][r ^ 1]; A.err = C.derr[r]; A.lim = C.limit[r];
+    A.mine = C.rb[r][r]; A.other = C.rb[r][r ^ 1]; A.fm = C.rf[r][r]; A.fo = C.rf[r][r ^ 1]; A.err = C.derr[r] + 1; A.lim = C.limit[r];
     A.scale = c.expert_weights_scale;
+    // G9_RS_TAG=1 (off by default on gfx900 until measured on dual-MI25; on by default upstream v2.2.3 on MI50)
+    static const bool tag = getenv("G9_RS_TAG") && atoi(getenv("G9_RS_TAG")) != 0;
+    if (tag) A.two |= rs::RS_TAG;
     if (hc_own_) { const int n0 = (nt + 1) / 2; A.oc0 = r ? n0 : 0; A.oc1 = r ? nt : n0; }   // k_ffm only (k_ffn swaps whole rows)
     static const bool shh = !getenv("G9_RS_SHH") || atoi(getenv("G9_RS_SHH")) != 0;   // one column: shared expert down on idle blocks
     static float * shx[16] = {};

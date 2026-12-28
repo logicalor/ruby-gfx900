@@ -1,7 +1,17 @@
 cmake_minimum_required(VERSION 3.21)
+# the GPU target: gfx906 (MI50 / MI60, the default) or gfx900 (MI25 / Vega 10: no v_dot*, see src/kernels/g9_dot.h).
+# -DGPU_TARGETS=gfx900, -DAMDGPU_TARGETS=gfx900, or -DCMAKE_HIP_ARCHITECTURES=gfx900 picks it.
+# Must be chosen BEFORE project(... HIP) so CMake respects CMAKE_HIP_ARCHITECTURES.
+if (DEFINED GPU_TARGETS AND NOT GPU_TARGETS STREQUAL "")
+    set(CMAKE_HIP_ARCHITECTURES ${GPU_TARGETS})
+elseif (DEFINED AMDGPU_TARGETS AND NOT AMDGPU_TARGETS STREQUAL "")
+    set(CMAKE_HIP_ARCHITECTURES ${AMDGPU_TARGETS})
+elseif (NOT DEFINED CMAKE_HIP_ARCHITECTURES OR CMAKE_HIP_ARCHITECTURES STREQUAL "")
+    set(CMAKE_HIP_ARCHITECTURES gfx906)
+endif()
 project(g9 LANGUAGES C CXX HIP)
 
-# g9: a gfx906 (MI50) inference engine. Our own GPU code; vendored llama.cpp provides the GGUF reader,
+# g9: a gfx906 (MI50) / gfx900 (MI25) inference engine. Our own GPU code; vendored llama.cpp provides the GGUF reader,
 # the reference dequantisers (the correctness oracle), the tokenizer, chat templates and the sampler.
 
 set(CMAKE_CXX_STANDARD 17)
@@ -9,15 +19,6 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_HIP_STANDARD 17)
 if (NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
-endif()
-# the GPU target: gfx906 (MI50 / MI60, the default) or gfx900 (MI25 / Vega 10: no v_dot*, see src/kernels/g9_dot.h).
-# -DGPU_TARGETS=gfx900, -DAMDGPU_TARGETS=gfx900, or -DCMAKE_HIP_ARCHITECTURES=gfx900 picks it.
-if (DEFINED GPU_TARGETS AND NOT GPU_TARGETS STREQUAL "")
-    set(CMAKE_HIP_ARCHITECTURES ${GPU_TARGETS})
-elseif (DEFINED AMDGPU_TARGETS AND NOT AMDGPU_TARGETS STREQUAL "")
-    set(CMAKE_HIP_ARCHITECTURES ${AMDGPU_TARGETS})
-elseif (NOT DEFINED CMAKE_HIP_ARCHITECTURES OR CMAKE_HIP_ARCHITECTURES STREQUAL "")
-    set(CMAKE_HIP_ARCHITECTURES gfx906)
 endif()
 message(STATUS "g9: HIP target ${CMAKE_HIP_ARCHITECTURES}")
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -221,7 +222,7 @@ set_target_properties(g9-nemochonk-chat-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY
 #   test_glimmer_state MODEL.gguf [DFLASH.gguf]   a card (G9_TSPLIT=0,1: two): the KV ring, graphs, checkpoints and drafts by bits
 #   test_glimmer_api                   CPU only: /v1/messages bodies -> Glimmer prompts (defer_loading prefix stability, effort)
 option(G9_GLIMMER_TESTS "build the Muse Glimmer unit tests" ON)
-if (G9_GLIMMER_TESTS)
+if (G9_GLIMMER_TESTS AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     add_executable(test_glimmer_chat tests/test_glimmer_chat.cpp src/text/glimmer_chat.cpp)
     target_include_directories(test_glimmer_chat PRIVATE src/text ${LCPP}/vendor)
     set_target_properties(test_glimmer_chat PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
@@ -249,20 +250,36 @@ if (G9_GLIMMER_TESTS)
     set_target_properties(test_glimmer_api PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 endif()
 
-# Host-RAM stacked n-gram lookup drafter & load-aware DFlash-2 verify scaling (CPU only, no HIP)
-find_package(Threads REQUIRED)
-add_executable(test_ngram_stack EXCLUDE_FROM_ALL tests/test_ngram_stack.cpp)
-target_include_directories(test_ngram_stack PRIVATE src/core)
-target_link_libraries(test_ngram_stack PRIVATE Threads::Threads)
-set_target_properties(test_ngram_stack PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    # CPU only: IQ3 expert MMQ compatibility with the items matvec.
+    add_executable(g9-iq3-items-test EXCLUDE_FROM_ALL tests/iq3-items.cpp)
+    target_include_directories(g9-iq3-items-test PRIVATE src/kernels)
+    target_compile_options(g9-iq3-items-test PRIVATE -ffp-contract=off)
+    set_target_properties(g9-iq3-items-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    # CPU only: which prompt is read first beside a long one (src/core/read_order.h)
+    add_executable(g9-read-order-test EXCLUDE_FROM_ALL tests/read-order.cpp)
+    target_include_directories(g9-read-order-test PRIVATE src/core)
+    set_target_properties(g9-read-order-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    # CPU only: wait_limit.h deadline and report checks
+    add_executable(g9-wait-limit-test EXCLUDE_FROM_ALL tests/wait_limit.cpp)
+    target_include_directories(g9-wait-limit-test PRIVATE src/core)
+    set_target_properties(g9-wait-limit-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
-# Elastic ExpCache: profiles, weighted HBM2 allocation, elastic chunks on CPU + GPU smoke test on device 0
-add_executable(test_exp_cache_elastic EXCLUDE_FROM_ALL tests/test_exp_cache_elastic.cpp)
-target_compile_definitions(test_exp_cache_elastic PRIVATE G9_EXP_CACHE_GPU_TEST)
-target_link_libraries(test_exp_cache_elastic PRIVATE g9core)
-set_target_properties(test_exp_cache_elastic PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    # Host-RAM stacked n-gram lookup drafter & load-aware DFlash-2 verify scaling (CPU only, no HIP)
+    find_package(Threads REQUIRED)
+    add_executable(test_ngram_stack EXCLUDE_FROM_ALL tests/test_ngram_stack.cpp)
+    target_include_directories(test_ngram_stack PRIVATE src/core)
+    target_link_libraries(test_ngram_stack PRIVATE Threads::Threads)
+    set_target_properties(test_ngram_stack PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
-# N-card card-list / pipeline / replica parsers, N-way weight slicing, and KV-head replication (CPU only)
-add_executable(test_ncard_slice EXCLUDE_FROM_ALL tests/test_ncard_slice.cpp)
-target_include_directories(test_ncard_slice PRIVATE src/core ${LCPP}/ggml/include)
-set_target_properties(test_ncard_slice PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    # Elastic ExpCache: profiles, weighted HBM2 allocation, elastic chunks on CPU + GPU smoke test on device 0
+    add_executable(test_exp_cache_elastic EXCLUDE_FROM_ALL tests/test_exp_cache_elastic.cpp)
+    target_compile_definitions(test_exp_cache_elastic PRIVATE G9_EXP_CACHE_GPU_TEST)
+    target_link_libraries(test_exp_cache_elastic PRIVATE g9core)
+    set_target_properties(test_exp_cache_elastic PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+    # N-card card-list / pipeline / replica parsers, N-way weight slicing, and KV-head replication (CPU only)
+    add_executable(test_ncard_slice EXCLUDE_FROM_ALL tests/test_ncard_slice.cpp)
+    target_include_directories(test_ncard_slice PRIVATE src/core ${LCPP}/ggml/include)
+    set_target_properties(test_ncard_slice PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+endif()

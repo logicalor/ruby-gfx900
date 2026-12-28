@@ -64,6 +64,7 @@
 #include "cards.h"
 #include "mtp_head.h"
 #include "spec_ctl.h"
+#include "read_order.h"
 #include "ngram_pool.h"
 #include "dfl_ctl.h"
 #include "../src/models/qwen4-35b-a3b/dflash2.h"
@@ -151,6 +152,7 @@ struct GenOut {
     std::string text, finish = "stop";
     std::string stop_word;   // the request's stop string that ended the reply, if one did
     int n_prompt = 0, n_gen = 0, n_reused = 0, cycles = 0, accepted = 0;
+    struct Drafts { int cycles = 0, tokens = 0, kept = 0; } by[3];   // cycles / accepted by who drafted: MTP head, prompt lookup, DFlash2
     int img_rows = 0, img_rows_reused = 0, enc_hits = 0;   // image rows in the prompt / in the reused decoder prefix
     double t_prompt = 0, t_gen = 0;
 };
@@ -644,6 +646,7 @@ private:
         int mode = 0;                             // 0 plain sampling, 1 greedy MTP, 2 sampled MTP
         bool ready = false, reading = false;      // prompt read: decoding; its prefill is running
         size_t need = 0; int skips = 0;           // tokens left to read (estimate); times another prefill went first
+        size_t over = 0;                          // tokens read ahead of this prompt since its reading began (read_order.h)
         bool dirty = false;                       // a read did not finish: the state is past cur, so the next read rewinds
         size_t kept = 0;                          // G9_READ_KEEP: the prefix a read stopped by its client kept (a checkpoint), 0: none
         bool bl_ok = false;                       // ph / pt complete: MTP can go on
@@ -655,7 +658,7 @@ private:
         int32_t y = -1;                           // the last token emitted, not yet fed
         const float * ph = nullptr;               // MTP: the hidden state the next draft starts from
         std::vector<int32_t> pt;                  // MTP: tokens since ph (pair i: row i of ph, pt[i]); the last is y
-        DraftSwitch sw; bool in_sw = false;       // which drafter, per cycle
+        DraftSwitch sw; bool in_sw = false, dfl_now = false;   // which drafter, per cycle; settle: the drafts are DFlash2's
         DflCtl dc;                                // DFlash2: drafts to verify
         bool keep_pairs = false;                  // settle: append the cycle's pairs to hb
         bool lk_run = false;                      // the last cycle took a long lookup's drafts, all of them
@@ -1256,6 +1259,8 @@ private:
         S.keep_pairs = true;
         struct R { bool & b; ~R() { b = false; } } r{S.keep_pairs};
         const long acc0 = S.job->out.accepted;
+        R by{S.dfl_now};
+        S.dfl_now = true;
         settle(s, d, w, d0, ng, -1);
         const int a = (int) (S.job->out.accepted - acc0);
         auto ms = [](clk::time_point a, clk::time_point b) { return (float) std::chrono::duration<double, std::milli>(b - a).count(); };
@@ -1315,6 +1320,8 @@ private:
         if (S.learn) S.stack.observe_tokens(&S.cur[S.cur.size() - (size_t) a - 1], a + 1);
         if (!S.keep_pairs) S.mtp_n = sched_ ? S.cur.size() - a : S.cur.size();
         ++out.cycles; out.accepted += acc;
+        GenOut::Drafts & by = out.by[ng > 0 ? 1 : S.dfl_now ? 2 : 0];
+        ++by.cycles; by.tokens += D; by.kept += acc;
         S.y = nxt;
         if (S.keep_pairs) {   // appended to the slot's own rows
             const size_t HW = m.h_width();
@@ -1535,6 +1542,7 @@ private:
 
     // what the decoding slots act do next, mt of them able to use MTP: one batched plain step, MTP cycles in turn, or (2
     // slots) one MTP cycle together, by the measured tokens a ms of each
+    bool reader_batch_logged_ = false;
     enum Round { PLAIN, TURNS, PAIR };
     Round next_round(const std::vector<int> & act, const std::vector<int> & mt) {
         if (mt.empty()) return PLAIN;
@@ -1542,6 +1550,15 @@ private:
         if (!sched_) return PLAIN;
         const size_t B = act.size();
         const int h = rd_slot_ >= 0;
+        // A cold slot normally forces four serial MTP probes for every writer.
+        // While the Qwen4 reader shares the card, batch crowded rounds instead.
+        if (h && mc_.qwen.qwen4 && mt.size() >= 4) {
+            if (!reader_batch_logged_) {
+                fprintf(stderr, "g9-server: Qwen4 batching %zu writers beside the prompt reader\n", B);
+                reader_batch_logged_ = true;
+            }
+            return PLAIN;
+        }
         const std::vector<double> & pl_ms = pl_ms_[h];
         const std::vector<int> & pl_n = pl_n_[h];
         const bool pair = can_pair(act, mt);
@@ -1671,7 +1688,7 @@ private:
     }
     void read_prompt(int s) {
         Slot & S = S_[s];
-        S.reading = true;
+        S.reading = true; S.over = 0;
         g_pf.begin(pf_off_ + s, (int) S.need, (int) (S.job->T.size() - S.need));
         try { start(s); }
         catch (const std::exception & e) { m_->drop_n(); fail(s, e.what()); }
@@ -1704,8 +1721,16 @@ private:
             admit();
             m.use_slot(s);
             const size_t left = S_[s].job->T.size() - std::min(S_[s].job->T.size(), (size_t) m.n_past());
-            const int p = next_prompt(left);
-            if (p >= 0) { read_prompt(p); pay(); }
+            // G9_READ_BOUND (default 1; 0: no bound): a long prompt is not held up for ever by shorter ones (read_order.h)
+            static const bool bound = !getenv("G9_READ_BOUND") || atoi(getenv("G9_READ_BOUND")) != 0;
+            const size_t under = bound ? read_first_under(left, S_[s].need, S_[s].over, (size_t) std::max(1, m.pchunk())) : left;
+            const int p = next_prompt(under);
+            if (p >= 0) {
+                const size_t n = S_[p].need;
+                read_prompt(p);
+                S_[s].over += n + S_[p].over;
+                pay();
+            }
         }
         m.use_slot(s);
     }
@@ -1740,7 +1765,9 @@ private:
         rd_->chunk_done = [this] { mark_read(rd_slot_, rd_->n_past()); g_pf.mark(pf_off_ + rd_slot_, rd_->n_past()); };
         rd_->yield_want = [this] {   // between two layers
             gone_mid(rd_slot_);
+            rd_pace_.wait();
             rd_->set_cus(rd_share_ ? rd_cus_ : 0);
+            rd_pace_.mark(rd_->stream());
             rd_left_ = rd_total_ - std::min(rd_total_, (size_t) rd_->n_past());
             return false;
         };
@@ -1916,6 +1943,22 @@ private:
     std::atomic<size_t> rd_left_{0};
     size_t rd_fr_ = 0;                     // VRAM free before the reader was made (0 once its use has been logged)
     std::atomic<bool> rd_share_{false};    // other slots decode: it keeps to rd_cus_
+    // The reader queues at most two layers ahead of the card. Expert rows grouped on the card (G9_MOE_DEV) need no readback a
+    // layer, so without this a whole chunk was queued at once: a slot that began to write just after it waited behind up to
+    // a chunk's work on every CU (pauses of 0.3 to 1.3 s with 4 slots), and set_cus came too late for it.
+    struct ReadPace {
+        hipEvent_t ev[2] = {};
+        bool set[2] = {};
+        unsigned k = 0;
+        void wait() { if (set[k & 1]) G9_CK(hipEventSynchronize(ev[k & 1])); }   // the mark of two layers ago
+        void mark(hipStream_t st) {
+            const unsigned i = k & 1;
+            if (!ev[i]) G9_CK(hipEventCreateWithFlags(&ev[i], hipEventDisableTiming));
+            G9_CK(hipEventRecord(ev[i], st));
+            set[i] = true; ++k;
+        }
+        ~ReadPace() { for (hipEvent_t e : ev) if (e) (void) hipEventDestroy(e); }
+    } rd_pace_;                            // the reader's thread only
     const bool prof_ = getenv("G9_SRV_PROF") != nullptr;   // step profile in the request log (syncs after decode)
     // G9_SRV_PROF, MTP cycles: [0] the head's and lookups it confirmed, [1] lookup runs; time by part: the lookup, the head's
     // passes (with the pairs it was behind), the verify (synced), the rest
@@ -4316,6 +4359,18 @@ int main(int argc, char ** argv) {
         // Qwen: the template's required grammar lets text come before the call (and then the model cannot stop);
         // instead its tool-call grammar (tool_choice auto) applies from the first answer token, not lazily
         if (need_call && !ink_chat) in.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+        if (!schema.is_null() && !in.tools.empty() && !need_call && in.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
+            // the grammar below takes a call or the JSON answer and no other text. A model that is not told so finds its
+            // answer blocked and calls a tool again, without end (codex exec --output-schema)
+            const std::string say = "When you are done with the tools, or need none, give your final answer as JSON only, with no other text. It must match this JSON schema:\n" + schema.dump();
+            if (in.messages.empty() || (in.messages[0].role != "system" && in.messages[0].role != "developer")) {
+                common_chat_msg m; m.role = "system"; m.content = say;
+                in.messages.insert(in.messages.begin(), m);
+            } else if (!in.messages[0].content_parts.empty()) {
+                common_chat_msg_content_part t; t.type = "text"; t.text = "\n\n" + say;
+                in.messages[0].content_parts.push_back(t);
+            } else in.messages[0].content += "\n\n" + say;
+        }
         common_chat_params & cp = *p.cp;
         const auto not_listed = g9api::tools_not_listed(body);
         cp = g9api::apply_tools(tx.templates(), in, not_listed);
@@ -4337,11 +4392,21 @@ int main(int argc, char ** argv) {
             g.grammar = gp;
         } else if (!ink_chat && cp.grammar_lazy && !cp.grammar.empty() && !(getenv("G9_TOOL_GRAMMAR") && atoi(getenv("G9_TOOL_GRAMMAR")) == 0)) g.grammar = p.cp;
         if (!schema.is_null()) {   // response_format: the answer (after any thinking) is JSON matching the schema
-            if (!in.tools.empty() && in.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE)
-                throw std::invalid_argument("response_format json_object / json_schema cannot be combined with tools");
+            // beside tools the reply is a tool call or the JSON answer (codex exec --output-schema sends both); a required call wins
+            const bool beside = !in.tools.empty() && in.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
             auto gp = std::make_shared<common_chat_params>();
             gp->grammar = json_schema_to_grammar(common_json::parse(schema.dump()));
-            if (ink_chat) {
+            if (beside && need_call && !ink_chat) gp = nullptr;   // the grammar set above
+            else if (beside && !ink_chat) {
+                const std::string calls = g9api::grammar_calls_required(cp.grammar);
+                if (calls.empty()) throw std::invalid_argument("response_format json_object / json_schema cannot be combined with tools on this model");
+                gp->grammar = g9api::grammar_calls_or_answer(calls, gp->grammar);
+                gp->grammar_lazy = false;
+                gp->generation_prompt = cp.generation_prompt;
+                gp->preserved_tokens = cp.preserved_tokens;
+                gp->thinking_start_tag = cp.thinking_start_tag;
+                gp->thinking_end_tags = cp.thinking_end_tags;
+            } else if (ink_chat) {
                 // Inkling's answer is a block <|content_text|>...<|end_message|> after its thinking blocks: a lazy grammar
                 // from <|content_text|> (grammar literals match a control token's text) to <|end_message|>, then the end
                 std::string & gm = gp->grammar;
@@ -4360,7 +4425,7 @@ int main(int argc, char ** argv) {
                 gp->thinking_start_tag = cp.thinking_start_tag;
                 gp->thinking_end_tags = cp.thinking_end_tags;
             }
-            g.grammar = gp;
+            if (gp) g.grammar = gp;
         }
         if (ink_chat && need_call) {
             // Inkling, tool_choice required: no text block (<|content_text|> is never sampled), and its tool block
@@ -4534,10 +4599,17 @@ int main(int argc, char ** argv) {
         auto usage = [](const GenOut & o) {
             return json{{"prompt_tokens", o.n_prompt}, {"completion_tokens", o.n_gen}, {"total_tokens", o.n_prompt + o.n_gen}};
         };
-        auto timings = [](const GenOut & o) {
+        auto timings = [mtp_d](const GenOut & o) {
             json t = {{"prompt_n", o.n_prompt - o.n_reused}, {"cache_n", o.n_reused}, {"prompt_ms", o.t_prompt * 1e3},
                       {"predicted_n", o.n_gen}, {"predicted_ms", o.t_gen * 1e3}, {"predicted_per_second", o.t_gen > 0 ? o.n_gen / o.t_gen : 0.0}};
-            if (o.cycles) t["draft_accepted_per_cycle"] = (double) o.accepted / o.cycles;
+            if (o.cycles) {
+                t["draft_accepted_per_cycle"] = (double) o.accepted / o.cycles;
+                json d = {{"max_depth", mtp_d}, {"gap", mtp_gap}, {"vocab", draft_vocab}};   // vocab 0: full, or chosen each cycle
+                static const char * const who[] = {"mtp", "lookup", "dflash"};
+                for (int k = 0; k < 3; ++k)
+                    if (o.by[k].cycles) d[who[k]] = {{"cycles", o.by[k].cycles}, {"drafted", o.by[k].tokens}, {"accepted", o.by[k].kept}};
+                t["draft"] = d;
+            }
             if (o.img_rows) { t["image_rows"] = o.img_rows; t["image_rows_reused"] = o.img_rows_reused; t["image_encoder_cache_hits"] = o.enc_hits; }
             return t;
         };
