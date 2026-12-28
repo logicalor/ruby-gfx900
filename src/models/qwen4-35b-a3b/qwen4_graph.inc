@@ -71,7 +71,7 @@ void Q4GraphsDel::operator()(Q4Graphs * p) const { delete p; }
 static int q4_graph_cols() {
     static const int n = [] {
         const int v = getenv("G9_Q4_GRAPH") ? atoi(getenv("G9_Q4_GRAPH")) : 1;
-        static const char * dbg[] = {"G9_PARTS", "G9_FFN_TS", "G9_HCF_TS", "G9_MOE_STAT", "G9_HC_SLOW", "G9_ATTN_PERTOK"};   // results read or events recorded inside a pass
+        static const char * dbg[] = {"G9_PARTS", "G9_FFN_TS", "G9_HCF_TS", "G9_MOE_STAT", "G9_HC_SLOW", "G9_ATTN_PERTOK", "G9_RS_TRACE"};   // results read or events recorded inside a pass
         for (const char * e : dbg) if (getenv(e)) return 0;
         return !DGraphs::enabled() || v <= 0 ? 0 : v == 1 ? (int) Qwen35::NMAX : v;
     }();

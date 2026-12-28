@@ -36,10 +36,13 @@ __device__ __forceinline__ void gbar(const FfnArgs & A, unsigned gen) {
     __threadfence(); __syncthreads();
     if (threadIdx.x == 0) {
         atomicAdd(c, 1u);
-        const unsigned long long t0 = wall_clock64();   // a block that never starts (grid not resident at once) must not hang the card
-        while ((int) (__hip_atomic_load(c, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) - gen * gridDim.x) < 0) {
-            __builtin_amdgcn_s_sleep(1);
-            if (wall_clock64() - t0 > A.lim) { atomicAdd(A.err, 1); break; }
+        if (!ts_failed()) {
+            const unsigned long long t0 = wall_clock64();   // a block that never starts (grid not resident at once) must not hang the card
+            for (unsigned p = 0; (int) (__hip_atomic_load(c, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) - gen * gridDim.x) < 0; ++p) {
+                __builtin_amdgcn_s_sleep(1);
+                if ((p & 63u) == 63u && ts_failed()) break;
+                if (A.lim && wall_clock64() - t0 > A.lim) { ts_trip_cnt(A.err); break; }
+            }
         }
     }
     __syncthreads();
@@ -63,9 +66,12 @@ __device__ __forceinline__ void xswap(const FfnArgs & A, int * src, int n, int c
             const volatile xs_i4 * p = (const volatile xs_i4 *) (A.other + base + 4 * g);
             const unsigned long long t0 = wall_clock64();
             xs_i4 v = *p;
-            while (v.w != seq) {
-                if (wall_clock64() - t0 > A.lim) { atomicAdd(A.err, 1); break; }
-                v = *p;
+            if (!ts_failed()) {
+                for (unsigned k = 0; v.w != seq; ++k) {
+                    if ((k & 63u) == 63u && ts_failed()) break;
+                    if (A.lim && wall_clock64() - t0 > A.lim) { ts_trip_cnt(A.err); break; }
+                    v = *p;
+                }
             }
             if (A.ts && sp >= 0 && g == 0) A.ts[b * 16 + sp] += wall_clock64() - t0;
             src[3 * g] = v.x;
@@ -80,12 +86,15 @@ __device__ __forceinline__ void xswap(const FfnArgs & A, int * src, int n, int c
     __threadfence_system(); __syncthreads();
     if (threadIdx.x == 0) {
         __hip_atomic_store(A.fm + (b * 2 + (seq & 1)) * FS, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-        const unsigned long long t0 = wall_clock64();
-        while (__hip_atomic_load(A.fo + (b * 2 + (seq & 1)) * FS, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - seq < 0) {
-            __builtin_amdgcn_s_sleep(1);
-            if (wall_clock64() - t0 > A.lim) { atomicAdd(A.err, 1); break; }
+        if (!ts_failed()) {
+            const unsigned long long t0 = wall_clock64();
+            for (unsigned p = 0; __hip_atomic_load(A.fo + (b * 2 + (seq & 1)) * FS, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - seq < 0; ++p) {
+                __builtin_amdgcn_s_sleep(1);
+                if ((p & 63u) == 63u && ts_failed()) break;
+                if (A.lim && wall_clock64() - t0 > A.lim) { ts_trip_cnt(A.err); break; }
+            }
+            if (A.ts && sp >= 0) A.ts[b * 16 + sp] += wall_clock64() - t0;
         }
-        if (A.ts && sp >= 0) A.ts[b * 16 + sp] += wall_clock64() - t0;
     }
     __syncthreads(); __threadfence_system();
     for (int i = threadIdx.x; i < n; i += BT) src[i] = A.other[o + i];
@@ -545,11 +554,12 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen>
         }
         RS_TS(7)
         if (hlp) {   // the helper's rows (nr is 0 or 1 here)
-            if (nr && tid == 0) {
+            if (nr && tid == 0 && !ts_failed()) {
                 const unsigned long long t0 = wall_clock64();
-                while ((int) (__hip_atomic_load(A.shf + b, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) - tok) < 0) {
+                for (unsigned p = 0; (int) (__hip_atomic_load(A.shf + b, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) - tok) < 0; ++p) {
                     __builtin_amdgcn_s_sleep(1);
-                    if (wall_clock64() - t0 > A.lim) { atomicAdd(A.err, 1); break; }
+                    if ((p & 63u) == 63u && ts_failed()) break;
+                    if (A.lim && wall_clock64() - t0 > A.lim) { ts_trip_cnt(A.err); break; }
                 }
             }
             __syncthreads();
@@ -795,11 +805,12 @@ template <int FM> static __device__ __forceinline__ void fm_q8(const uint32_t (&
 // then g9_lsync), then loads what it needs after the barrier, then waits
 static __device__ __forceinline__ void gbar_arrive(const FfnArgs & A) { if (threadIdx.x == 0) atomicAdd(A.bar, 1u); }
 static __device__ __forceinline__ void gbar_wait(const FfnArgs & A, unsigned gen) {
-    if (threadIdx.x == 0) {
+    if (threadIdx.x == 0 && !ts_failed()) {
         const unsigned long long t0 = wall_clock64();
-        while ((int) (__hip_atomic_load(A.bar, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) - gen * gridDim.x) < 0) {
+        for (unsigned p = 0; (int) (__hip_atomic_load(A.bar, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) - gen * gridDim.x) < 0; ++p) {
             __builtin_amdgcn_s_sleep(1);
-            if (wall_clock64() - t0 > A.lim) { atomicAdd(A.err, 1); break; }
+            if ((p & 63u) == 63u && ts_failed()) break;
+            if (A.lim && wall_clock64() - t0 > A.lim) { ts_trip_cnt(A.err); break; }
         }
     }
     g9_lsync();
@@ -810,10 +821,12 @@ static __device__ __forceinline__ void gbar_wait(const FfnArgs & A, unsigned gen
 constexpr int FLG_P = 64, RS_BAR = 1024;
 static __device__ __forceinline__ void flag_set(const FfnArgs & A, int i, unsigned tok) { __hip_atomic_store(A.bar + i, tok, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT); }
 static __device__ __forceinline__ void flag_wait(const FfnArgs & A, int i, unsigned tok) {   // one thread; then g9_lsync and the cache invalidation
+    if (ts_failed()) return;
     const unsigned long long t0 = wall_clock64();
-    while ((int) (__hip_atomic_load(A.bar + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) - tok) < 0) {
+    for (unsigned p = 0; (int) (__hip_atomic_load(A.bar + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) - tok) < 0; ++p) {
         __builtin_amdgcn_s_sleep(1);
-        if (wall_clock64() - t0 > A.lim) { atomicAdd(A.err, 1); return; }
+        if ((p & 63u) == 63u && ts_failed()) return;
+        if (A.lim && wall_clock64() - t0 > A.lim) { ts_trip_cnt(A.err); return; }
     }
 }
 // FM: columns a chunk. Phases: router, x records | barrier | every block picks all columns' experts and builds the same
@@ -1143,12 +1156,15 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4
         __threadfence_system(); __syncthreads();
         if (tid == 0) {
             __hip_atomic_store(A.fm + (b * 2 + (seq & 1)) * FS, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-            const unsigned long long t0 = wall_clock64();
-            while (__hip_atomic_load(A.fo + (b * 2 + (seq & 1)) * FS, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - seq < 0) {
-                __builtin_amdgcn_s_sleep(1);
-                if (wall_clock64() - t0 > A.lim) { atomicAdd(A.err, 1); break; }
+            if (!ts_failed()) {
+                const unsigned long long t0 = wall_clock64();
+                for (unsigned p = 0; __hip_atomic_load(A.fo + (b * 2 + (seq & 1)) * FS, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - seq < 0; ++p) {
+                    __builtin_amdgcn_s_sleep(1);
+                    if ((p & 63u) == 63u && ts_failed()) break;
+                    if (A.lim && wall_clock64() - t0 > A.lim) { ts_trip_cnt(A.err); break; }
+                }
+                if (A.ts) A.ts[b * 16 + 13] += wall_clock64() - t0;
             }
-            if (A.ts) A.ts[b * 16 + 13] += wall_clock64() - t0;
         }
         __syncthreads(); __threadfence_system();
 #pragma unroll
@@ -1183,10 +1199,13 @@ __global__ void __launch_bounds__(256) k_rs_join(const int * __restrict__ src, i
         *(volatile int *) (f_mine + blockIdx.x * TS_FS) = seq;
         __threadfence_system();
         const volatile int * fo = f_other + blockIdx.x * TS_FS;
-        const unsigned long long t0 = wall_clock64();
-        while (*fo - seq < 0) {
-            __builtin_amdgcn_s_sleep(2);
-            if (wall_clock64() - t0 > limit) { *(volatile int *) err = seq; break; }
+        if (!ts_failed()) {
+            const unsigned long long t0 = wall_clock64();
+            for (unsigned p = 0; *fo - seq < 0; ++p) {
+                __builtin_amdgcn_s_sleep(2);
+                if ((p & 63u) == 63u && ts_failed()) break;
+                if (limit && wall_clock64() - t0 > limit) { ts_trip_seq(err, seq); break; }
+            }
         }
     }
     __syncthreads();
@@ -1215,6 +1234,7 @@ void TsComm::join(int r, const void * src, int64_t ss, void * dst, int64_t ds, i
         static const size_t dma = (size_t) (getenv("G9_RS_DMA") ? atoll(getenv("G9_RS_DMA")) : 128) << 10;
         const size_t by = (size_t) m * w * 4;
         if (dma && by >= dma) {
+            trace_pre(r, s, "join_dma", q, (size_t) m * w);
             const int * sp = (const int *) src + o * ss;
             int * dp = (int *) dst + o * ds, * out = (int *) stg[r], * in = out + TS_FLOATS;
             const unsigned gb = (unsigned) std::min<size_t>(240, (by / 16 + 255) / 256);
@@ -1224,10 +1244,13 @@ void TsComm::join(int r, const void * src, int64_t ss, void * dst, int64_t ds, i
             G9_CK(hipMemcpyAsync(in, buf[r ^ 1] + slot * TS_FLOATS, by, hipMemcpyHostToDevice, s));
             if (sp != dp + r * w) k_rs_copy<<<gb, 256, 0, s>>>(out, w, dp + r * w, ds, w, m);
             k_rs_copy<<<gb, 256, 0, s>>>(in, w, dp + (r ^ 1) * w, ds, w, m);
+            trace_post(r, s, "join_dma", q, (size_t) m * w);
             continue;
         }
+        trace_pre(r, s, "join", q, (size_t) m * w);
         k_rs_join<<<nb, 256, 0, s>>>((const int *) src + o * ss, ss, (int *) dst + o * ds, ds, w, m, r, (int *) dbuf[r][r] + slot * TS_FLOATS,
                                      (const int *) dbuf[r][r ^ 1] + slot * TS_FLOATS, fm, fo, (int) q, derr[r], limit[r]);
+        trace_post(r, s, "join", q, (size_t) m * w);
     }
 }
 
@@ -1344,11 +1367,15 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
         rs::FfmBuf B;
         B.yp = (uint32_t *) fmb[ts_dev_]; B.hp = B.yp + ny; B.sp = B.hp + nh; B.dn = (float *) (B.sp + ns); B.sd = B.dn + nd;
         // one swap a call: seq2 + 1, so the two halves of the swap buffer still alternate (the other card may be reading the last)
+        C.trace_pre(r, st_, "k_ffm", C.seq2[r] + 1, (size_t) nt, il);
         kern2<<<rs::RS_G, rs::BT, 0, st_>>>(A, B, nt, q4g_gen(rs_gen_ + 1), C.sq<&Q4Step::seq2>(r, C.seq2[r]));
         rs_gen_ += 2; C.seq2[r] += 1;
+        C.trace_post(r, st_, "k_ffm", C.seq2[r], (size_t) nt, il);
     } else {
+    C.trace_pre(r, st_, "k_ffn", C.seq2[r] + 1, (size_t) nt, il);
     kern<<<rs::RS_G, rs::BT, 0, st_>>>(A, nt, q4g_gen(rs_gen_ + 1), C.sq<&Q4Step::seq2>(r, C.seq2[r] + 1));
     rs_gen_ += 3; C.seq2[r] += 2;
+    C.trace_post(r, st_, "k_ffn", C.seq2[r], (size_t) nt, il);
     }
     if (A.ts && ++tsn[r][nt] % ts_every == 0) {
         unsigned long long h[64 * 16 + 1];

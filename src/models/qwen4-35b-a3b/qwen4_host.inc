@@ -225,7 +225,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
                     X.on = hc_own_ ? 2 : 1; X.p0 = r ? 0 : n0; X.np = nt - nr; X.seq = CM.sq<&Q4Step::seq2>(r, ++CM.seq2[r]);
                     X.R = R; X.bo = bo; X.inj = io; X.xo = xo; X.qo = qo; X.inj_new = inn;
                     X.mine = CM.rb[r][r]; X.other = CM.rb[r][r ^ 1]; X.fm = CM.rf[r][r]; X.fo = CM.rf[r][r ^ 1];
-                    X.err = CM.derr[r]; X.lim = CM.limit[r];
+                    X.err = CM.derr[r] + 1; X.lim = CM.limit[r];
                 }
                 // both cards take the same kernel: k_hcx cuts the swap by blocks of half of a card's columns
                 if (q4_hc_x() && X.on && nt > 8) {
@@ -233,17 +233,22 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
                         k_hc_post<<<dim3((E + 255) / 256, X.np), 256, 0, st_>>>(R + (size_t) X.p0 * HW, bo + (size_t) X.p0 * E, io + (size_t) X.p0 * Q4_HC, E, c.hc);
                         X.on = 2;
                     }
+                    comm_->trace_pre(ts_rank_, st_, "k_hcx", comm_->seq2[ts_rank_], (size_t) nt);
                     run_w(nr, c0, X, true);
+                    comm_->trace_post(ts_rank_, st_, "k_hcx", comm_->seq2[ts_rank_], (size_t) nt);
                     hinj_p_ ^= 1;
                     q8_src_ = xn_.as<float>();
                     return;
                 }
                 if (nr <= hcw && nr <= 4 && X.np <= 7) {
+                    if (X.on) comm_->trace_pre(ts_rank_, st_, "k_hcw", comm_->seq2[ts_rank_], (size_t) nt);
                     run_w(nr, c0, X);
+                    if (X.on) comm_->trace_post(ts_rank_, st_, "k_hcw", comm_->seq2[ts_rank_], (size_t) nt);
                     hinj_p_ ^= 1;
                     q8_src_ = xn_.as<float>();
                     return;
                 }
+                if (X.on) comm_->trace_pre(ts_rank_, st_, "k_hcfn", comm_->seq2[ts_rank_], (size_t) nt);
                 float * Rc = R + (size_t) c0 * Q4_HC * E;
                 const float * boc = bo ? bo + (size_t) c0 * E : nullptr;
                 float * ioc = io + (size_t) c0 * Q4_HC, * innc = inn + (size_t) c0 * Q4_HC, * xoc = xo + (size_t) c0 * E;
@@ -253,6 +258,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
                 switch (nr) { Q4_FN(2) Q4_FN(3) Q4_FN(4) Q4_FN(5) Q4_FN(6) Q4_FN(7) Q4_FN(8) Q4_FN(9) Q4_FN(10) Q4_FN(11) Q4_FN(12)
                               Q4_FN(13) Q4_FN(14) Q4_FN(15) default: Q4_FN(16) }
 #undef Q4_FN
+                if (X.on) comm_->trace_post(ts_rank_, st_, "k_hcfn", comm_->seq2[ts_rank_], (size_t) nt);
                 hinj_p_ ^= 1;
                 q8_src_ = xn_.as<float>();
                 return;

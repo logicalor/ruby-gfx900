@@ -282,10 +282,13 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
         __threadfence_system(); __syncthreads();
         if (tid == 0) {
             __hip_atomic_store(X.fm + (b * 2 + (xsq & 1)) * HC_FS, xsq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-            const unsigned long long t0 = wall_clock64();
-            while (__hip_atomic_load(X.fo + (b * 2 + (xsq & 1)) * HC_FS, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - xsq < 0) {
-                __builtin_amdgcn_s_sleep(1);
-                if (wall_clock64() - t0 > X.lim) { atomicAdd(X.err, 1); break; }
+            if (!ts_failed()) {
+                const unsigned long long t0 = wall_clock64();
+                for (unsigned p = 0; __hip_atomic_load(X.fo + (b * 2 + (xsq & 1)) * HC_FS, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - xsq < 0; ++p) {
+                    __builtin_amdgcn_s_sleep(1);
+                    if ((p & 63u) == 63u && ts_failed()) break;
+                    if (X.lim && wall_clock64() - t0 > X.lim) { ts_trip_cnt(X.err); break; }
+                }
             }
         }
         __syncthreads(); __threadfence_system();
@@ -601,10 +604,13 @@ template <int NT> __global__ void __launch_bounds__(512) k_hcw(const HcwArgs A, 
         __threadfence_system(); __syncthreads();
         if (tid == 0) {
             __hip_atomic_store(X.fm + (b * 2 + (xsq & 1)) * HC_FS, xsq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-            const unsigned long long t0 = wall_clock64();
-            while (__hip_atomic_load(X.fo + (b * 2 + (xsq & 1)) * HC_FS, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - xsq < 0) {
-                __builtin_amdgcn_s_sleep(1);
-                if (wall_clock64() - t0 > X.lim) { atomicAdd(X.err, 1); break; }
+            if (!ts_failed()) {
+                const unsigned long long t0 = wall_clock64();
+                for (unsigned p = 0; __hip_atomic_load(X.fo + (b * 2 + (xsq & 1)) * HC_FS, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - xsq < 0; ++p) {
+                    __builtin_amdgcn_s_sleep(1);
+                    if ((p & 63u) == 63u && ts_failed()) break;
+                    if (X.lim && wall_clock64() - t0 > X.lim) { ts_trip_cnt(X.err); break; }
+                }
             }
         }
         __syncthreads(); __threadfence_system();
@@ -644,10 +650,13 @@ peer:
 __device__ unsigned long long g9_hcx_arrive;
 constexpr int HXW = 20;   // words of a q8_1 block here: hcw_q8's 16 and the scale, 3 spare (whole float4s)
 static __device__ __forceinline__ void hcx_bar(const HcCs & X) {   // the calling thread only: arrive, wait for the launch's other 63
-    const unsigned long long a = atomicAdd(&g9_hcx_arrive, 1ull), target = (a / 64 + 1) * 64, t0 = wall_clock64();
-    while (__hip_atomic_load(&g9_hcx_arrive, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < target) {
+    const unsigned long long a = atomicAdd(&g9_hcx_arrive, 1ull), target = (a / 64 + 1) * 64;
+    if (ts_failed()) return;
+    const unsigned long long t0 = wall_clock64();
+    for (unsigned p = 0; __hip_atomic_load(&g9_hcx_arrive, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < target; ++p) {
         __builtin_amdgcn_s_sleep(1);
-        if (wall_clock64() - t0 > X.lim) { atomicAdd(X.err, 1); break; }
+        if ((p & 63u) == 63u && ts_failed()) break;
+        if (X.lim && wall_clock64() - t0 > X.lim) { ts_trip_cnt(X.err); break; }
     }
 }
 constexpr int HCX_KB = 14;
@@ -886,10 +895,13 @@ template <int NT> __global__ void __launch_bounds__(512) k_hcx(const HcwArgs A, 
         __threadfence_system(); __syncthreads();
         if (tid == 0) {
             __hip_atomic_store(X.fm + (b * 2 + (xsq & 1)) * HC_FS, xsq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-            const unsigned long long t0 = wall_clock64();
-            while (__hip_atomic_load(X.fo + (b * 2 + (xsq & 1)) * HC_FS, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - xsq < 0) {
-                __builtin_amdgcn_s_sleep(1);
-                if (wall_clock64() - t0 > X.lim) { atomicAdd(X.err, 1); break; }
+            if (!ts_failed()) {
+                const unsigned long long t0 = wall_clock64();
+                for (unsigned p = 0; __hip_atomic_load(X.fo + (b * 2 + (xsq & 1)) * HC_FS, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - xsq < 0; ++p) {
+                    __builtin_amdgcn_s_sleep(1);
+                    if ((p & 63u) == 63u && ts_failed()) break;
+                    if (X.lim && wall_clock64() - t0 > X.lim) { ts_trip_cnt(X.err); break; }
+                }
             }
         }
         __syncthreads(); __threadfence_system();

@@ -36,7 +36,7 @@ __global__ void k_g27_step(Q4Step v, int * m9) {
 static bool g27_graph_on() {
     static const bool on = [] {
         if (!getenv("G9_27B_GRAPH") || atoi(getenv("G9_27B_GRAPH")) == 0 || !DGraphs::enabled()) return false;
-        static const char * dbg[] = {"G9_PARTS", "G9_ATTN_PERTOK", "G9_ATTN_PF_OLD"};   // results read or events recorded inside a pass
+        static const char * dbg[] = {"G9_PARTS", "G9_ATTN_PERTOK", "G9_ATTN_PF_OLD", "G9_RS_TRACE"};   // results read or events recorded inside a pass
         for (const char * e : dbg) if (getenv(e)) return false;
         return true;
     }();

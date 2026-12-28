@@ -22,6 +22,7 @@ static unsigned long long g9_mock_atomic_load(unsigned long long * p, int, int) 
 #define __hip_atomic_store g9_mock_atomic_store
 #define __hip_atomic_load g9_mock_atomic_load
 #include "wait_limit.h"
+#include "../src/models/qwen3.8-27b/ts_wait.h"
 #undef __builtin_amdgcn_dispatch_ptr
 #undef __builtin_amdgcn_s_sleep
 #undef __hip_atomic_store
@@ -67,6 +68,16 @@ int main() {
     setenv("G9_WAIT_LIMIT", "0", 1); CHECK(wait_limit_s() == 0);
     setenv("G9_WAIT_LIMIT", "5", 1); CHECK(wait_limit_s() == 5);
     for (const char * v : {"-1", "x", "5s", "99999"}) { setenv("G9_WAIT_LIMIT", v, 1); CHECK(wait_limit_s() == 30); }
+    {
+        int e[2 * TS_ERR] = {}, dev[2] = {0, 1};
+        CHECK(ts_wait_error(e, dev, 5).empty());
+        e[0] = 17; e[TS_ERR + 1] = 64;
+        const std::string t = ts_wait_error(e, dev, 5);
+        CHECK(t.find("card 0: exchange 17 waited 5 s for the other card") != std::string::npos);
+        CHECK(t.find("card 1: 64 group waits in a split kernel took 5 s") != std::string::npos);
+        e[0] = -1; e[TS_ERR + 1] = 0;
+        CHECK(ts_wait_error(e, dev).find("card 0: a group of the recurrent kernel waited 30 s") != std::string::npos);
+    }
     printf(bad ? "%d checks failed\n" : "wait_limit: all checks passed\n", bad);
     return bad != 0;
 }

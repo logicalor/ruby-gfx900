@@ -29,10 +29,13 @@ __global__ void __launch_bounds__(256) k_ts_sum(float * __restrict__ x, float * 
         *(volatile int *) (f_mine + blockIdx.x * TS_FS) = seq;
         __threadfence_system();
         const volatile int * fo = f_other + blockIdx.x * TS_FS;
-        const unsigned long long t0 = wall_clock64();
-        while (*fo - seq < 0) {
-            __builtin_amdgcn_s_sleep(2);
-            if (wall_clock64() - t0 > limit) { *(volatile int *) err = seq; break; }   // never hang the card
+        if (!ts_failed()) {
+            const unsigned long long t0 = wall_clock64();
+            for (unsigned p = 0; *fo - seq < 0; ++p) {
+                __builtin_amdgcn_s_sleep(2);
+                if ((p & 63u) == 63u && ts_failed()) break;
+                if (limit && wall_clock64() - t0 > limit) { ts_trip_seq(err, seq); break; }   // never hang the card
+            }
         }
     }
     __syncthreads();
@@ -60,10 +63,13 @@ __global__ void __launch_bounds__(256) k_ts_sum_own(const float * __restrict__ x
         *(volatile int *) (f_mine + blockIdx.x * TS_FS) = seq;
         __threadfence_system();
         const volatile int * fo = f_other + blockIdx.x * TS_FS;
-        const unsigned long long t0 = wall_clock64();
-        while (*fo - seq < 0) {
-            __builtin_amdgcn_s_sleep(2);
-            if (wall_clock64() - t0 > limit) { *(volatile int *) err = seq; break; }   // never hang the card
+        if (!ts_failed()) {
+            const unsigned long long t0 = wall_clock64();
+            for (unsigned p = 0; *fo - seq < 0; ++p) {
+                __builtin_amdgcn_s_sleep(2);
+                if ((p & 63u) == 63u && ts_failed()) break;
+                if (limit && wall_clock64() - t0 > limit) { ts_trip_seq(err, seq); break; }   // never hang the card
+            }
         }
     }
     __syncthreads();
@@ -118,10 +124,13 @@ template <bool H> __global__ void __launch_bounds__(256) k_ts_suml(float * __res
         } else {
             if (lane == 0) {
                 const volatile int * fo = f_other + (size_t) b * TS_FS;
-                const unsigned long long t0 = wall_clock64();
-                while (done[pr] < k || *fo - seq < 0) {
-                    __builtin_amdgcn_s_sleep(1);
-                    if (wall_clock64() - t0 > limit) { *(volatile int *) err = seq; break; }   // never hang the card
+                if (!ts_failed()) {
+                    const unsigned long long t0 = wall_clock64();
+                    for (unsigned p = 0; done[pr] < k || *fo - seq < 0; ++p) {
+                        __builtin_amdgcn_s_sleep(1);
+                        if ((p & 63u) == 63u && ts_failed()) break;
+                        if (limit && wall_clock64() - t0 > limit) { ts_trip_seq(err, seq); break; }   // never hang the card
+                    }
                 }
             }
             __threadfence_system();
@@ -183,10 +192,13 @@ template <bool H, bool ADD> __global__ void __launch_bounds__(256) k_ts_xch(floa
         } else {
             if (lane == 0) {
                 const volatile int * fo = f_other + (size_t) b * TS_FS;
-                const unsigned long long t0 = wall_clock64();
-                while (*fo - seq < 0) {
-                    __builtin_amdgcn_s_sleep(1);
-                    if (wall_clock64() - t0 > limit) { *(volatile int *) err = seq; break; }
+                if (!ts_failed()) {
+                    const unsigned long long t0 = wall_clock64();
+                    for (unsigned p = 0; *fo - seq < 0; ++p) {
+                        __builtin_amdgcn_s_sleep(1);
+                        if ((p & 63u) == 63u && ts_failed()) break;
+                        if (limit && wall_clock64() - t0 > limit) { ts_trip_seq(err, seq); break; }
+                    }
                 }
             }
             __threadfence_system();
@@ -259,6 +271,26 @@ struct TsComm {
 #endif
     static int f16() { static const int v = getenv("G9_TS_F16") ? atoi(getenv("G9_TS_F16")) : F16; return v; }
     static int lblk() { static const int v = getenv("G9_TS_LONG") ? atoi(getenv("G9_TS_LONG")) : 16; return v; }
+    static bool trace_on() { static const bool on = getenv("G9_RS_TRACE") && atoi(getenv("G9_RS_TRACE")) != 0; return on; }
+    void trace_pre(int r, hipStream_t s, const char * op, uint32_t q, size_t n, int extra = -1) const {
+        if (!trace_on()) return;
+        if (extra >= 0) fprintf(stderr, "rs-trace: card %d (rank %d) pre %s seq=%u n=%zu layer=%d\n", dev[r], r, op, q, n, extra);
+        else fprintf(stderr, "rs-trace: card %d (rank %d) pre %s seq=%u n=%zu\n", dev[r], r, op, q, n);
+        fflush(stderr);
+        G9_CK(hipStreamSynchronize(s));
+        wait_check();
+        if (extra >= 0) fprintf(stderr, "rs-trace: card %d (rank %d) run %s seq=%u n=%zu layer=%d\n", dev[r], r, op, q, n, extra);
+        else fprintf(stderr, "rs-trace: card %d (rank %d) run %s seq=%u n=%zu\n", dev[r], r, op, q, n);
+        fflush(stderr);
+    }
+    void trace_post(int r, hipStream_t s, const char * op, uint32_t q, size_t n, int extra = -1) const {
+        if (!trace_on()) return;
+        G9_CK(hipStreamSynchronize(s));
+        check();
+        if (extra >= 0) fprintf(stderr, "rs-trace: card %d (rank %d) ok  %s seq=%u n=%zu layer=%d\n", dev[r], r, op, q, n, extra);
+        else fprintf(stderr, "rs-trace: card %d (rank %d) ok  %s seq=%u n=%zu\n", dev[r], r, op, q, n);
+        fflush(stderr);
+    }
     int * fl(int r, int q, int slot = 0) const { return dfl[r][q] + (size_t) slot * TS_NB * TS_FS; }
     // G9_RS_P2P (rs_p2p.inc): p2p[q] set: rank q's halves and flags are in card q^1's VRAM (p2p_mem[q]), written over P2P, read locally
     bool p2p[2] = {}, p2p_long = false;
@@ -306,7 +338,10 @@ struct TsComm {
             G9_CK(hipMalloc((void **) &stg[r], 2 * TS_FLOATS * 4));
             int khz = 0;
             G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev[r]));
-            limit[r] = (unsigned long long) (khz > 0 ? khz : 100000) * 1000ull * 30ull;   // 30 s
+            const int ws = wait_limit_s();
+            limit[r] = ws > 0 ? (unsigned long long) (khz > 0 ? khz : 100000) * 1000ull * (unsigned) ws : 0ull;
+            unsigned z = 0;
+            G9_CK(hipMemcpyToSymbol(HIP_SYMBOL(g9_ts_fail), &z, sizeof z));
         }
         p2p_init();
         G9_CK(hipSetDevice(dev[0]));
@@ -328,15 +363,24 @@ struct TsComm {
             const uint32_t q = ++seq3[r];
             auto np = [&](size_t n) { return o < n ? (int) (std::min(TSL_FLOATS, n - o) / TSL_PC) : 0; };
             auto * kern = half ? (add ? k_ts_xch<true, true> : k_ts_xch<true, false>) : (add ? k_ts_xch<false, true> : k_ts_xch<false, false>);
+            const char * op = add ? (half ? "xch_add_f16" : "xch_add") : (half ? "xch_f16" : "xch");
+            trace_pre(r, s, op, q, std::max(ns, nd) - o);
             kern<<<(unsigned) lblk(), 256, 0, s>>>(src + o, np(ns), dst + o, np(nd), lb[r][r], lb[r][r ^ 1], lf[r][r], lf[r][r ^ 1],
                                                    sq<&Q4Step::seq3>(r, q), derr[r], limit[r]);
+            trace_post(r, s, op, q, std::max(ns, nd) - o);
         }
     }
     // half: cross as fp16 (long sums of two ranks only)
     void sum(int r, float * x, size_t n, hipStream_t s, bool half = false) {
         if (many) {
             if (dg[r]) nog[r] = true;   // plain launches with the host's count: not captured
-            for (size_t o = 0; o < n; o += CN_FLOATS) many->allreduce_f32(r, s, x + o, (int) std::min(CN_FLOATS, n - o), ++seq[r]);
+            for (size_t o = 0; o < n; o += CN_FLOATS) {
+                const uint32_t q = ++seq[r];
+                const int m = (int) std::min(CN_FLOATS, n - o);
+                trace_pre(r, s, "comm_n", q, (size_t) m);
+                many->allreduce_f32(r, s, x + o, m, q);
+                trace_post(r, s, "comm_n", q, (size_t) m);
+            }
             return;
         }
         if (spt[r] && n == spt[r]) {
@@ -349,8 +393,11 @@ struct TsComm {
                 const size_t m = std::min(TSL_FLOATS, n - o);
                 const uint32_t q = ++seq3[r];
                 auto * kern = half ? k_ts_suml<true> : k_ts_suml<false>;
+                const char * op = half ? "suml_f16" : "suml";
+                trace_pre(r, s, op, q, m);
                 kern<<<(unsigned) lblk(), 256, 0, s>>>(x + o, lb[r][r], lb[r][r ^ 1], (int) (m / TSL_PC), lf[r][r], lf[r][r ^ 1],
                                                        sq<&Q4Step::seq3>(r, q), derr[r], limit[r]);
+                trace_post(r, s, op, q, m);
             }
             return;
         }
@@ -360,8 +407,10 @@ struct TsComm {
             static const int g = getenv("G9_TS_G") && atoi(getenv("G9_TS_G")) >= 64 ? atoi(getenv("G9_TS_G")) : 256;   // floats a block (PCIe latency: more blocks for short sums)
             const int nb = std::max(1, std::min(TS_NB, (m + g - 1) / g));
             int * fm = fl(r, r), * fo = fl(r, r ^ 1);
+            trace_pre(r, s, "sum", q, (size_t) m);
             k_ts_sum<<<nb, 256, 0, s>>>(x + o, dbuf[r][r], dbuf[r][r ^ 1], m, fm, fo, sq<&Q4Step::seq>(r, q),
                                         derr[r], limit[r]);
+            trace_post(r, s, "sum", q, (size_t) m);
         }
     }
     // sum() of nt rows of E where rank r keeps its own columns only (rank 0 the first (nt + 1) / 2): sends its partial of the other card's
@@ -371,8 +420,10 @@ struct TsComm {
         const uint32_t q = ++seq[r];
         const int nb = std::max(1, std::min(TS_NB, (n0 * E + 255) / 256));
         int * fm = fl(r, r), * fo = fl(r, r ^ 1);
+        trace_pre(r, s, "sum_own", q, (size_t) nt * E);
         k_ts_sum_own<<<nb, 256, 0, s>>>(x + (size_t) p0 * E, np * E, x + (size_t) c0 * E, nr * E, dbuf[r][r],
                                         dbuf[r][r ^ 1], fm, fo, sq<&Q4Step::seq>(r, q), derr[r], limit[r]);
+        trace_post(r, s, "sum_own", q, (size_t) nt * E);
     }
     void join(int r, const void * src, int64_t ss, void * dst, int64_t ds, int w, int n, hipStream_t s);   // qwen4_rsplit.inc
     // G9_SPLIT_CANCEL: a fanned prefill's chunk-start handshake (Qwen35::pf_split_edge), host memory only. Each rank counts the
@@ -393,7 +444,7 @@ struct TsComm {
         } else {
             int e[2 * TS_ERR];
             for (int i = 0; i < 2 * TS_ERR; ++i) e[i] = ((volatile int *) err)[i];
-            const std::string why = ts_wait_error(e, dev);
+            const std::string why = ts_wait_error(e, dev, wait_limit_s());
             if (why.empty()) return;
             fprintf(stderr, "g9: tensor split: %s\n", why.c_str());
         }
