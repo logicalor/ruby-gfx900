@@ -1,5 +1,6 @@
 // CPU-only regression for the #96 input and composition contract.
 #include "adapter.h"
+#include "lora_pack.h"
 #include "gguf.h"
 #include <cmath>
 #include <cstring>
@@ -193,7 +194,34 @@ void run(const fs::path & files) {
     need(!beside.replaced() && beside.at(q).type == GGML_TYPE_Q4_0 && slices.size() == 2 &&
          slices[0].s == 1 && slices[1].s == -0.5f &&
          ggml_fp16_to_fp32(slices[0].A[31]) == 32.0f && ggml_fp16_to_fp32(slices[0].B[1]) == 1.0f,
-         "dense beside stack shape/order/scale");
+          "dense beside stack shape/order/scale");
+
+    // The same Qwen4 stack that merges on one card must keep separate
+    // padded pairs on a row split. Reject a mixed alias before any update.
+    setenv("G9_RSPLIT", "0,1", 1);
+    GGUFFile runtime;
+    runtime.open(q4);
+    check_adapter_stack_mode(specs);
+    reject("trunk attention", [&] { apply_adapter_stack(runtime, specs); });
+    need(!runtime.replaced() && runtime.low_rank.empty(), "mixed stack changed base");
+    reject("requires Qwen4", [&] { adapter_stack_budget(beside, both); });
+    const std::vector<AdapterSpec> projections = {{p, .5f}, {adapter, -.25f}};
+    adapter_stack_plan(runtime, projections);
+    need(runtime.planned_beside.at(q).sum == 8 && runtime.planned_type.empty(), "row-split rank plan");
+    apply_adapter_stack(runtime, projections);
+    const auto & pairs = runtime.low_rank.at(q);
+    need(!runtime.replaced() && pairs.size() == 2 && pairs[0].s == 1 && pairs[1].s == -.5f, "row-split scale/order");
+    const auto kv = pack_lora(pairs[1], runtime.at(q), {1, 2, false, false, 2}, 1, 2);
+    need(kv.r == 4 && kv.N == 2 && ggml_fp16_to_fp32(kv.B4[4]) == 2 && !kv.B4[5], "replicated KV and padding");
+    setenv("G9_RSPLIT", "0,1,2", 1);
+    reject("two cards", [&] { adapter_stack_budget(runtime, projections); });
+    unsetenv("G9_RSPLIT");
+    setenv("G9_ADAPTER_BESIDE", "1", 1);
+    GGUFFile explicit_mode;
+    explicit_mode.open(q4);
+    apply_adapter_stack(explicit_mode, projections);
+    need(!explicit_mode.replaced() && explicit_mode.low_rank.at(q).size() == 2, "explicit one-card runtime");
+    unsetenv("G9_ADAPTER_BESIDE");
 }
 
 } // namespace

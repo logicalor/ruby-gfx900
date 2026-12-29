@@ -32,11 +32,14 @@ bool adapter_from_env(GGUFFile & f);
 void adapter_plan(GGUFFile & f);
 
 struct AdapterSpec { std::string path; float scale = 1.0f; };
+// Shared target policy. Explicit Qwen4 runtime mode is all-or-nothing.
+bool adapter_beside(const GGUFFile & f, const std::string & name, int mode, bool keeps_type);
 float adapter_stack_scale(const std::string & value);
 AdapterSpec adapter_stack_spec(const std::string & value);
 std::vector<AdapterSpec> adapter_stack_from_env();
 void check_adapter_stack_mode(const std::vector<AdapterSpec> & specs, bool incompatible = false);
 size_t adapter_stack_budget(const GGUFFile & f, const std::vector<AdapterSpec> & specs);
+void adapter_stack_plan(GGUFFile & f, const std::vector<AdapterSpec> & specs);
 void apply_adapter_stack(GGUFFile & f, const std::vector<AdapterSpec> & specs);
 
 } // namespace g9

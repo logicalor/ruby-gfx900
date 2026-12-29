@@ -79,9 +79,17 @@ public:
     bool replaced() const { return !own_.empty(); }
     std::map<std::string, std::vector<LowRank>> low_rank;   // per matrix, in adapter order
     // what an adapter that is applied later will need, for the fit check (adapter.h adapter_plan): a matrix's stored type, and the
-    // bytes beside it
+    // sum and maximum of the padded ranks beside it, before splitting
     std::map<std::string, ggml_type> planned_type;
-    std::map<std::string, size_t> planned_beside;
+    struct Ranks {
+        size_t sum = 0, peak = 0;
+        void add(size_t r) {
+            r = (r + 3) / 4 * 4;
+            sum += r;
+            if (r > peak) peak = r;
+        }
+    };
+    std::map<std::string, Ranks> planned_beside;
     bool stacked_adapters = false;   // runtime loaded through --lora/G9_LORA
 
 private:

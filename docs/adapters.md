@@ -9,7 +9,7 @@ There are two ways. Use one or the other, not both:
 |---|---|---|
 | Files | one LoRA GGUF | PEFT folders, `.safetensors` files or LoRA GGUFs |
 | How many | 1 | up to 8, added together |
-| Cards | one card, a copy on each (`--cards`) or a layer split; Qwen3.8-27B also with the tensor split | one card, without DFlash2 |
+| Cards | one card, replicas, or a split with merged weights; Qwen3.8-27B also with the tensor split | one card, or Qwen4 attention on two cards with `G9_RSPLIT`, without DFlash2 |
 | Docker | `-e ADAPTER=file.gguf` | `-e G9_LORA=/models/folder` |
 
 `--lora` is based on [@glock2how](https://github.com/glock2how)'s work in [#96](https://github.com/G0ldd1/ruby-gfx906/pull/96).
@@ -60,6 +60,30 @@ g9-server MODEL.gguf --lora ~/adapters/style --lora ~/adapters/tools:0.5
 - Ranks and alphas that differ by layer work. Trained biases don't.
 - In Docker, list them with commas: `-e G9_LORA=/models/style,/models/tools:0.5`. `--lora` on the command line replaces that list.
 
+## Unmerged Qwen4 attention
+
+On two MI25s, `G9_RSPLIT` with `--lora` keeps the base weights intact, even for Q8_0.
+Instead of rounding the adapter into the quantized matrix, Ruby adds `scale * B * (A * x)`
+to each projection. The adapter is fixed at startup and shared by all slots.
+
+```bash
+G9_RSPLIT=0,1 g9-server MODEL.gguf --lora ADAPTER.gguf --slots 4
+G9_RSPLIT=0,1 G9_LORA=/models/adapter.gguf g9-gen MODEL.gguf --check-n --mtp 0 -p "Write a Python function to sort an array."
+```
+
+* `--adapter FILE` still merges Qwen4 weights by default. Set `G9_ADAPTER_BESIDE=1`
+  to request unmerged execution with that flag, or with `--lora` on one card.
+* Runtime mode accepts trunk `attn_q`, `attn_k`, `attn_v` and `attn_output` only.
+  A stack containing another active target fails at startup. Use a single merged
+  GGUF for other projections. Layer and tensor splits and DFlash are excluded.
+* Both ranks keep A for Q/K/V and the B rows belonging to their heads. For output,
+  the default splits A by input columns and keeps all of B on both cards. With
+  `G9_RS_KO=0` each rank uses the full adapter after joining the floating-point inputs.
+* `g9-lora-test MODEL.gguf ADAPTER-F16.gguf --cpu` compares the packed full and split
+  updates with a double-precision reference and checks the fit on both ranks.
+  Omit `--cpu` to test both HIP matvec and rocBLAS prefill on a single GPU. Use
+  `g9-gen --check-n` and `--batch 4` on the pair for integration checks.
+
 ## Tools
 
 `g9-gen` takes the same flags as `g9-server`. `g9-kld` reads `G9_ADAPTER` or `G9_LORA`.
@@ -83,7 +107,7 @@ Requests then choose with the `model` field. Each entry is a server of its own, 
 
 ## Memory and speed
 
-What happens to a weight matrix depends on its type:
+Outside the Qwen4 runtime mode above, what happens to a weight matrix depends on its type:
 
 | Matrix | With an adapter |
 |---|---|
@@ -102,7 +126,7 @@ Ruby refuses an adapter that would make the model more than 1 GiB larger. In tha
 | `is not a LoRA adapter` | `--adapter` wants a LoRA GGUF. [Convert](#convert-a-peft-adapter) a PEFT folder first, or use `--lora` |
 | `would make the model N MB larger` | Use a model file with the adapter merged in |
 | `cannot combine --adapter/G9_ADAPTER with --lora/G9_LORA` | Use one of the two |
-| `stacked adapters currently require one card without DFlash` | Use `--adapter`, or run on one card without the drafter |
+| `stacked adapters require one card or Qwen4 G9_RSPLIT without DFlash` | Use a supported layout without the drafter |
 
 An adapter changes the replies, so the quality figures in the README don't apply with one loaded.
 Activated LoRA (invocation tokens) is not supported.

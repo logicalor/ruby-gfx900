@@ -1,6 +1,7 @@
 // PEFT/GGUF stack loading, adapted from @glock2how's #96 loader (62775b41).
 // Use Ruby's existing weight replacement and dense low-rank evaluator.
 #include "adapter.h"
+#include "cards.h"
 
 #include <algorithm>
 #include <cmath>
@@ -99,19 +100,11 @@ struct Plan {
     std::vector<std::unique_ptr<Mapped>> peft;
     std::map<std::string, Target> targets;  // per-target slice order is the CLI order
     size_t active = 0, contributions = 0, budget = 0;
+    int beside_mode = -1;
 };
 
 bool keeps_type(ggml_type t) {
     return t == GGML_TYPE_Q8_0 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16 || t == GGML_TYPE_F32;
-}
-
-bool beside_target(const GGUFFile & f, const std::string & name) {
-    if (f.arch() != "qwen35" || blk_index(name) < 0) return false;
-    const std::string suffix = name.substr(name.find('.', 4) + 1);
-    for (const char * s : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
-                           "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"})
-        if (suffix == s) return true;
-    return false;
 }
 
 void add(Plan & plan, const GGUFFile & f, std::map<std::string, std::vector<std::pair<size_t, size_t>>> & seen,
@@ -166,7 +159,7 @@ void add(Plan & plan, const GGUFFile & f, std::map<std::string, std::vector<std:
     if (scale == 0) return;
     auto & target = plan.targets[name];
     target.w = &w;
-    target.beside = name == canonical && beside_target(f, name) && !keeps_type(w.type);
+    target.beside = adapter_beside(f, canonical, plan.beside_mode, keeps_type(w.type)) && name == canonical;
     target.type = keeps_type(w.type) ? w.type : GGML_TYPE_Q8_0;
     target.slices.push_back({pair, start, count, row, scale});
     ++plan.contributions;
@@ -368,6 +361,14 @@ Plan make_plan(const GGUFFile & f, const std::vector<AdapterSpec> & specs) {
     require(f.arch() == "qwen4exp" || f.arch() == "qwen35", "stacked adapters require a supported Qwen model");
     require(specs.size() <= max_adapters, "at most eight adapters");
     Plan plan;
+    const char * rs = getenv("G9_RSPLIT"), * mode = getenv("G9_ADAPTER_BESIDE");
+    if (rs && *rs) {
+        require(f.arch() == "qwen4exp", "row-split LoRA requires Qwen4");
+        require(parse_card_list("G9_RSPLIT", rs, 0).size() == 2, "row-split LoRA requires two cards");
+        require(!mode || !*mode || !strcmp(mode, "1") || !strcmp(mode, "-1"),
+                "row-split --lora runs unmerged; use --adapter for a merged GGUF");
+        plan.beside_mode = 1;
+    } else if (f.arch() == "qwen4exp" && mode && !strcmp(mode, "1")) plan.beside_mode = 1;
     for (const auto & spec : specs) {
         require(std::isfinite(spec.scale), "invalid adapter scale");
         struct stat st{};
@@ -516,15 +517,27 @@ void check_adapter_stack_mode(const std::vector<AdapterSpec> & specs, bool incom
     if (specs.empty()) return;
     const char * legacy = getenv("G9_ADAPTER");
     require(!legacy || !*legacy || !strcmp(legacy, "off"), "cannot combine --adapter/G9_ADAPTER with --lora/G9_LORA");
-    for (const char * k : {"G9_SPLIT", "G9_TSPLIT", "G9_RSPLIT", "G9_DFLASH"}) {
+    for (const char * k : {"G9_SPLIT", "G9_TSPLIT", "G9_DFLASH"}) {
         const char * value = getenv(k);
         incompatible |= value && *value && strcmp(value, "0");
     }
-    require(!incompatible, "stacked adapters currently require one card without DFlash");
+    require(!incompatible, "stacked adapters require one card or Qwen4 G9_RSPLIT without DFlash");
 }
 
 size_t adapter_stack_budget(const GGUFFile & f, const std::vector<AdapterSpec> & specs) {
     return specs.empty() ? 0 : make_plan(f, specs).budget;
+}
+
+void adapter_stack_plan(GGUFFile & f, const std::vector<AdapterSpec> & specs) {
+    const auto plan = make_plan(f, specs);
+    f.planned_type.clear();
+    f.planned_beside.clear();
+    for (const auto & [name, target] : plan.targets) {
+        if (target.beside) {
+            auto & ranks = f.planned_beside[name];
+            for (const auto & s : target.slices) ranks.add(s.pair.a.rows);
+        } else f.planned_type[name] = target.type;
+    }
 }
 
 void apply_adapter_stack(GGUFFile & f, const std::vector<AdapterSpec> & specs) {
@@ -542,7 +555,7 @@ void apply_adapter_stack(GGUFFile & f, const std::vector<AdapterSpec> & specs) {
     for (auto & [name, bytes] : merged) f.replace(name, plan.targets.at(name).type, std::move(bytes));
     f.low_rank = std::move(beside);
     f.stacked_adapters = !plan.targets.empty();
-    fprintf(stderr, "lora: %zu requested, %zu active, %zu merged and %zu beside targets; fit extra <= %zu bytes\n",
+    fprintf(stderr, "lora: %zu requested, %zu active, %zu merged and %zu beside targets; unsplit estimate %zu bytes\n",
             specs.size(), plan.active, merged.size(), f.low_rank.size(), plan.budget);
 }
 

@@ -142,6 +142,7 @@ target_include_directories(g9-clef-test PRIVATE ${LCPP}/vendor)
 g9_tool(g9-loader-test)   # CPU only: crafted / truncated / corrupted GGUF headers, split parts, load checks (tests/lib.sh UNIT)
 g9_tool(g9-checkpoint-test)
 g9_tool(g9-repack-test)
+g9_tool(g9-lora-test)   # Qwen4 projection math on CPU and HIP
 g9_tool(g9-mvtest)
 g9_tool(g9-dqtest)
 g9_tool(g9-kv-rotor-test)

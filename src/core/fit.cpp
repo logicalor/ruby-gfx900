@@ -1,4 +1,5 @@
 #include "fit.h"
+#include "qwen35.h"
 #include "flint.h"
 #include "device.h"
 #include "exp_cache.h"
@@ -154,7 +155,7 @@ static FitPlan fit_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp,
     for (auto & t : f.tensors()) if (t.name.find(".ffn_gate_up_exps.weight") != std::string::npos) { has_merged_exps = true; break; }
     const bool use_ec = c0.qwen4 && !has_merged_exps && lo == 0 && hi == c0.n_layer && ts_rank < 0 && ecfg.enabled();
     size_t ec_exp_bytes = 0;
-    bool beside = false;
+    size_t peak_rank = 0, max_k = 0, max_n = 0;
     for (auto & original : f.tensors()) {
         TensorInfo planned;
         if (auto it = f.planned_type.find(original.name); it != f.planned_type.end()) {
@@ -169,13 +170,21 @@ static FitPlan fit_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp,
         if ((!load_mtp || !mtp_path.empty()) && il >= c.n_layer) continue;   // --mtp-file replaces a built-in head
         if (il >= 0 && il < c.n_layer ? (il < lo || il >= hi) : !head) continue;
         // Account for the same padded ranks whether fitting before or after loading.
-        if (auto it = f.planned_beside.find(t.name); it != f.planned_beside.end()) {
-            p.weights += it->second;
-            beside = true;
-        }
+        GGUFFile::Ranks ranks;
         if (auto it = f.low_rank.find(t.name); it != f.low_rank.end()) {
-            for (const auto & l : it->second) p.weights += (size_t) ((l.r + 3) / 4 * 4) * (l.K + l.N) * 2;
-            beside = true;
+            for (const auto & l : it->second) ranks.add(l.r);
+        } else if (auto it = f.planned_beside.find(t.name); it != f.planned_beside.end()) ranks = it->second;
+        if (ranks.sum) {
+            size_t k = t.ne[0], rows = t.ne[1];
+            if (ts_rank >= 0 || (rs && rs_cut(t))) {
+                const TensorSlice cut = ts_slice(c0, t, n);
+                if (cut.dim == 0) k /= parts(t);
+                if (cut.dim == 1) rows /= parts(t);
+            }
+            p.weights += 2 * ranks.sum * (k + rows);
+            peak_rank = std::max(peak_rank, ranks.peak);
+            max_k = std::max(max_k, k);
+            max_n = std::max(max_n, rows);
         }
         if (ts_rank >= 0) {
             const TensorSlice s = ts_slice(c0, t);
@@ -195,7 +204,14 @@ static FitPlan fit_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp,
         if (is_routed_exp) ec_exp_bytes += card_mb;
         else p.weights += card_mb;
     }
-    if (beside) p.weights += 8 * MB;   // low-rank scratch, as adapter_stack_budget
+    if (peak_rank) {
+        // At most four projections share a pass, even for a stack. GEMM
+        // holds all A, one B and all A*x in fp32. Decode keeps separate A*x.
+        const char * chunk = getenv("G9_PCHUNK");
+        const size_t tokens = chunk ? std::max(0, atoi(chunk)) : CHUNK;
+        const size_t floats = peak_rank * (4 * (max_k + tokens + Qwen35::NMAX) + max_n);
+        p.weights += std::max(8 * MB, floats * sizeof(float));
+    }
     if (ec_exp_bytes > 0) {
         // Explicit pct/GB counts exact HBM2 expert slab; auto_fit reserves room for trunk/KV/scratch first.
         const double frac = (ecfg.pct >= 0.0 || ecfg.hbm_gb >= 0.0) ? exp_cache_fit_fraction(ec_exp_bytes, 0) : 0.0;

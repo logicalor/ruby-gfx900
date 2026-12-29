@@ -22,15 +22,17 @@ static std::vector<float> to_f32(const GGUFFile & f, const TensorInfo & t) {
     return v;
 }
 
-// the dense Qwen model's matrices that lora_add covers (qwen35.hip)
-static bool can_beside(const GGUFFile & f, const std::string & n) {
-    if (f.arch() != "qwen35" || n.rfind("blk.", 0) != 0) return false;
-    const size_t dot = n.find('.', 4);
-    if (dot == std::string::npos) return false;
-    const std::string e = n.substr(dot + 1);
-    for (const char * s : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"})
-        if (e == s) return true;
-    return false;
+bool adapter_beside(const GGUFFile & f, const std::string & name, int mode, bool keep) {
+    const int il = blk_index(name);
+    const auto e = il < 0 ? std::string() : name.substr(name.find('.', 4) + 1);
+    const bool attn = e == "attn_q.weight" || e == "attn_k.weight" || e == "attn_v.weight" || e == "attn_output.weight";
+    if (f.arch() == "qwen4exp" && mode == 1) {
+        if (!attn || il >= f.get_int(".block_count") - f.get_int(".nextn_predict_layers", 0))
+            throw std::runtime_error("adapter: Qwen4 runtime requires trunk attention Q/K/V/O: " + name);
+        return true;
+    }
+    return f.arch() == "qwen35" && mode != 0 && (mode == 1 || !keep) &&
+           (attn || e == "ffn_gate.weight" || e == "ffn_up.weight" || e == "ffn_down.weight");
 }
 
 static AdapterInfo adapter_run(GGUFFile & f, const std::string & path, float scale, int64_t max_grow, int beside, bool plan) {
@@ -69,7 +71,11 @@ static AdapterInfo adapter_run(GGUFFile & f, const std::string & path, float sca
             throw std::runtime_error("adapter: " + name + " has another shape than the model's");
         const bool keep = W.type == GGML_TYPE_Q8_0 || W.type == GGML_TYPE_F16 || W.type == GGML_TYPE_BF16 || W.type == GGML_TYPE_F32;
         in.rank = std::max(in.rank, (int) r);
-        if (beside != 0 && (beside == 1 || !keep) && can_beside(f, name)) { p.beside = true; continue; }
+        if (adapter_beside(f, name, beside, keep)) {
+            if (r > 4096 || W.ne[0] % 4) throw std::runtime_error("adapter: unsupported runtime shape for " + name);
+            p.beside = true;
+            continue;
+        }
         if (!keep && W.ne[0] % 32) throw std::runtime_error("adapter: " + name + " cannot be stored as Q8_0");
         p.type = keep ? W.type : GGML_TYPE_Q8_0;
         p.bytes = ggml_row_size(p.type, W.ne[0]) * (size_t) W.ne[1];
@@ -81,7 +87,11 @@ static AdapterInfo adapter_run(GGUFFile & f, const std::string & path, float sca
 
     if (plan) {
         for (auto & [name, p] : ps) {
-            if (p.beside) f.planned_beside[name] = (size_t) (p.A->ne[1] + 3) / 4 * 4 * (size_t) (p.W->ne[0] + p.W->ne[1]) * 2;   // rows of four (lora_load)
+            if (p.beside) {
+                GGUFFile::Ranks ranks;
+                ranks.add(p.A->ne[1]);
+                f.planned_beside[name] = ranks;
+            }
             else f.planned_type[name] = p.type;
         }
         return in;

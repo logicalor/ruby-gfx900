@@ -235,7 +235,7 @@ See [LoRA adapters](adapters.md) for examples, supported targets and memory cost
 |---|---|---|---|---|
 | `G9_ADAPTER` | unset | One Qwen LoRA GGUF path or `off`. | `--adapter FILE` | opt-in |
 | `G9_ADAPTER_SCALE` | `1` | Multiplies the adapter's own scale. | `--adapter-scale S` | opt-in |
-| `G9_ADAPTER_BESIDE` | `-1` | `1`: run eligible dense projections beside the model. `0`: merge all and lift the growth cap. | Single GGUF only. | debug |
+| `G9_ADAPTER_BESIDE` | `-1` | `1`: run eligible dense or Qwen4 attention projections beside the model. `0`: force a merge and lift the growth cap for `--adapter`. | `--lora` on row-split Qwen4 always runs unmerged. | opt-in |
 | `G9_LORA` | unset | Comma-separated PEFT or GGUF paths, each optionally followed by `:SCALE`. | Repeatable `--lora`, mutually exclusive with `G9_ADAPTER`. | opt-in |
 | `G9_PREFILL_N` | unset | Prefill with forward_n chunks (5 tokens) instead of the GEMM path. | A/B, bit-identity checks against decode. | debug |
 | `G9_PREFILL_1` | unset | g9-gen: prefill one token at a time with decode(). | Reference runs. | debug |

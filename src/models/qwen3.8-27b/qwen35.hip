@@ -6,6 +6,7 @@
 #include "qwen35.h"
 #include "../clef/clef.h"
 #include "gemm.h"
+#include "lora_pack.h"
 #include "../qwen4-35b-a3b/dflash2.h"
 #include <cstdio>
 #include <cstdlib>
@@ -2508,6 +2509,11 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         if (!c0.qwen4 && (c0.moe || !getenv("G9_RSPLIT_DENSE"))) throw std::runtime_error("row split (G9_RSPLIT): Qwen4 only");   // G9_RSPLIT_DENSE: Qwen3.8-27B, unfinished (long prompts and speed untested)
         rs_ = true; tse = rse;
     }
+    if (!f.low_rank.empty()) {
+        if (rs_ && !c0.qwen4) throw std::runtime_error("adapter: row-split runtime requires Qwen4");
+        if (c0.qwen4 && (!o.dflash_path.empty() || (getenv("G9_SPLIT") && *getenv("G9_SPLIT"))))
+            throw std::runtime_error("adapter: Qwen4 runtime requires one card or G9_RSPLIT without DFlash");
+    }
     if (peer_of) {
         comm_ = peer_of->comm; ts_rank_ = peer_of->rank; ts_dev_ = peer_of->dev; rs_ = peer_of->rs;
         G9_CK(hipSetDevice(ts_dev_));
@@ -3288,35 +3294,15 @@ void Qwen35::lora_load(const std::function<TensorSlice(const TensorInfo &)> & cu
         lora_passes_ = std::max(lora_passes_, slices.size());
         rmax = std::max(rmax, (int) (l.r + 3) / 4 * 4);
         if (o_.share) continue;
-        if (rs_) throw std::runtime_error("adapter: not with the row split (G9_RSPLIT) on this model; use one card, --cards or G9_TSPLIT");
         const TensorInfo & t = f_.at(name);
-        const TensorSlice c = cut ? cut(t) : TensorSlice{};
-        // A and transposed B both keep complete rank rows. Cut the same
-        // columns within each row as the base tensor, including replicated KV.
-        auto keep = [&](const std::vector<uint16_t> & v, int64_t width, int dim) {
-            if (c.dim != dim) return v;
-            const auto part = slice_part(c, t.ne, ggml_blck_size(t.type), ts_rank_, comm_->n, t.name);
-            const int64_t ne[] = {width, l.r, 1, 1};
-            std::vector<uint16_t> out(v.size() / part.parts);
-            slice_copy({0, c.chunk}, part, ne, 1, sizeof(uint16_t), (const uint8_t *) v.data(), (uint8_t *) out.data());
-            return out;
-        };
-        auto A = keep(l.A, l.K, 0);
-        const auto B = keep(l.B, l.N, 1);
+        const auto p = pack_lora(l, t, cut ? cut(t) : TensorSlice{}, ts_rank_, comm_ ? comm_->n : 1);
         auto m = std::make_shared<LoraMat>();
-        // gemm.h's layout: r rounded up to a multiple of 4 with zero rows, B in groups of four rows
-        const int64_t r4 = (l.r + 3) / 4 * 4, K = (int64_t) A.size() / l.r, N = (int64_t) B.size() / l.r;
-        if (K % 4) throw std::runtime_error("adapter: row length not a multiple of 4 in " + name);
-        A.resize((size_t) (r4 * K), 0);
-        std::vector<uint16_t> B4((size_t) (r4 * N), 0);
-        for (int64_t i = 0; i < l.r; ++i)
-            for (int64_t n = 0; n < N; ++n) B4[(size_t) ((i / 4 * N + n) * 4 + i % 4)] = B[(size_t) (i * N + n)];
-        m->K = (int) K; m->N = (int) N; m->r = (int) r4; m->s = l.s;
+        m->K = p.K; m->N = p.N; m->r = p.r; m->s = p.s;
         const int s = far_stage(t);
         DevScope d(s < 0 ? -1 : stages_[s]->dev);
-        m->A.alloc(A.size() * 2); m->B.alloc(B4.size() * 2);
-        G9_CK(hipMemcpy(m->A.p, A.data(), A.size() * 2, hipMemcpyHostToDevice));
-        G9_CK(hipMemcpy(m->B.p, B4.data(), B4.size() * 2, hipMemcpyHostToDevice));
+        m->A.alloc(p.A.size() * 2); m->B.alloc(p.B4.size() * 2);
+        G9_CK(hipMemcpy(m->A.p, p.A.data(), m->A.n, hipMemcpyHostToDevice));
+        G9_CK(hipMemcpy(m->B.p, p.B4.data(), m->B.n, hipMemcpyHostToDevice));
         lora_[name].push_back(std::move(m));
     }
     if (!rmax) return;
@@ -3556,7 +3542,8 @@ void Qwen35::out_attn(int il, int nt) {
         q8_src_ = nullptr;
         return;
     }
-    if (rs_out_i8(L(il, "attn_output.weight"), ao_.as<float>(), K, nt)) return;
+    // A joined output adapter needs the unquantized inputs of both ranks.
+    if ((!lora_passes_ || !lora_.count(L(il, "attn_output.weight"))) && rs_out_i8(L(il, "attn_output.weight"), ao_.as<float>(), K, nt)) return;
     part(PATT);
     comm_->join(ts_rank_, ao_.p, K, rsj_.p, 2 * K, K, nt, st_);
     part(PJOIN);
@@ -3630,8 +3617,12 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     }
     // Both trunk and draft used to call qsa_index immediately before layer_attn.
     if (c.qwen4 && idx_on_) qsa_index(il, nt, pbase, r8);
-    if (!(m9_att_ & 1)) {
-        if (r8 && nt == 1 && q8_src_ == xn_.as<float>() &&
+    if (m9_att_ & 1) {
+        // attn_mv9 already wrote the base Q/K/V, bypassing mvm.
+        if (lora_passes_) lora_add({{L(il, "attn_q.weight"), qg_.as<float>()}, {L(il, "attn_k.weight"), kk_.as<float>()},
+                                   {L(il, "attn_v.weight"), vv_.as<float>()}}, xn_.as<float>(), E, nt);
+    } else {
+        if (!lora_passes_ && r8 && nt == 1 && q8_src_ == xn_.as<float>() &&
             q4_r8_kv(M(L(il, "attn_k.weight")), M(L(il, "attn_v.weight")), q8_.p, kk_.as<float>(), vv_.as<float>(), st_))
             mv(L(il, "attn_q.weight"), xn_.as<float>(), E, qg_.as<float>(), nt);
         else

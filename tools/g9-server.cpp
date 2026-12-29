@@ -3722,7 +3722,7 @@ int main(int argc, char ** argv) {
             throw std::runtime_error("--adapter: Qwen models only");
         if (!adapter_specs.empty()) {
             if (arch != Arch::QWEN35) throw std::runtime_error("lora: Qwen models only");
-            fit_extra = adapter_stack_budget(ff, adapter_specs);
+            adapter_stack_plan(ff, adapter_specs);
         } else if (arch == Arch::QWEN35) adapter_plan(ff);   // --adapter: counted in the fit, applied by the engine
         tool_checkpoint = arch == Arch::QWEN35 && !mc.qwen.moe && !mc.qwen.qwen4 &&
                           getenv("G9_TOOL_CHECKPOINT") && std::string(getenv("G9_TOOL_CHECKPOINT")) == "1";
