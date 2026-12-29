@@ -41,6 +41,7 @@ struct QwenOptions {
 };
 
 class Gemm;
+struct LowRankMul;
 
 bool qwen35_is_mat(const TensorInfo & t, bool qwen4);   // the tensors Qwen35 uploads as matrices (Weights::load is_mat)
 struct TsGroup;
@@ -307,6 +308,15 @@ private:
     int & st_np(int s) { return s == slot_ ? n_past_ : park_[s].n_past; }
     int & st_po(int s) { return s == slot_ ? pos_off_ : park_[s].pos_off; }
     int mv_cols_ = NMAX;                   // matvec (not GEMM) up to this many columns (decode_batch: BMAX)
+    // a LoRA beside the weights (GGUFFile::low_rank, adapter.h): mv and mvm add s B (A x) to a matrix that has one
+    struct LoraMat { DevBuf A, B; int K = 0, N = 0, r = 0; float s = 1; };
+    std::map<std::string, std::vector<std::shared_ptr<const LoraMat>>> lora_;
+    size_t lora_passes_ = 0;
+    std::vector<DevBuf> lora_ax_;   // A x scratch per stage
+    void lora_load(const std::function<TensorSlice(const TensorInfo &)> & cut, const std::function<int(const TensorInfo &)> & far_stage);
+    bool lora_mul(std::initializer_list<std::pair<std::string, float *>> mo, int64_t K, LowRankMul & m, size_t pass = 0) const;   // false: none in this pass
+    void lora_add(std::initializer_list<std::pair<std::string, float *>> mo, const float * x, int64_t K, int nt);
+    void mv0(const std::string & name, const float * x, int64_t K, float * out, int nt);
     void mv(const std::string & name, const float * x, int64_t K, float * out, int nt = 1);   // quantise x (if needed) + matvec
     // several matrices on the same x; a prefill chunk runs them as one GEMM (G9_GEMM_NOFUSE=1: separately)
     void mvm(std::initializer_list<std::pair<std::string, float *>> mo, const float * x, int64_t K, int nt);

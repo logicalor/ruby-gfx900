@@ -26,6 +26,7 @@
 //   revert PAT|all         back to the built-in kernel(s)
 //   prompt TEXT | prompt-file PATH   the prompt of tg / ref / check (then cut to --prompt-tokens)
 //   quit
+#include "adapter.h"
 #include "gguf_file.h"
 #include "config.h"
 #include "qwen35.h"
@@ -195,6 +196,7 @@ int main(int argc, char ** argv) {
     if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-lab: Qwen models only\n"); return 1; }
     std::unique_ptr<Qwen35> mp;
     try {
+        adapter_from_env(f);
         vram_limit_from_env();
         fit_qwen_ctx(f, mc.qwen, false, false, 0, "", n_ctx, true, 1, argv[1]);
         QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = false;

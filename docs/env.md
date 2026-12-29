@@ -229,8 +229,14 @@ The drafter is the MTP block in a file of its own (`--mtp-file`). Drafts are alw
 
 ## Generation tools (g9-gen, g9-server)
 
+See [LoRA adapters](adapters.md) for examples, supported targets and memory costs.
+
 | Variable | Default | What it does | When to use it | Status |
 |---|---|---|---|---|
+| `G9_ADAPTER` | unset | One Qwen LoRA GGUF path or `off`. | `--adapter FILE` | opt-in |
+| `G9_ADAPTER_SCALE` | `1` | Multiplies the adapter's own scale. | `--adapter-scale S` | opt-in |
+| `G9_ADAPTER_BESIDE` | `-1` | `1`: run eligible dense projections beside the model. `0`: merge all and lift the growth cap. | Single GGUF only. | debug |
+| `G9_LORA` | unset | Comma-separated PEFT or GGUF paths, each optionally followed by `:SCALE`. | Repeatable `--lora`, mutually exclusive with `G9_ADAPTER`. | opt-in |
 | `G9_PREFILL_N` | unset | Prefill with forward_n chunks (5 tokens) instead of the GEMM path. | A/B, bit-identity checks against decode. | debug |
 | `G9_PREFILL_1` | unset | g9-gen: prefill one token at a time with decode(). | Reference runs. | debug |
 | `G9_LOGIT_HASH` | unset | g9-gen `--check-n` (Qwen, NemoChonk and, since v0.17, Muse Glimmer 1.5): `1` also prints one hash of every `decode()` logit of the prompt (`decode logits: N rows, hash ...`). `--check-n` compares a build with itself; equal hashes mean two builds, or two settings, give the same bits. Only `1` turns it on. `tune/autotune.py` uses it when the binary has it. | Checking that a kernel or a setting changes no bit. | debug |

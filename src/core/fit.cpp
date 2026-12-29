@@ -40,7 +40,7 @@ int FitPlan::max_ctx(int n_slots) const {
 
 static size_t mat_bytes(const TensorInfo & t) {
     size_t b;
-    const ggml_type raw = gdn_ab_raw(t.type, t.name, t.ne[1], t.ne[2] * t.ne[3]);   // as Weights::load
+    const ggml_type raw = gdn_ab_raw(t.type, t.name, t.ne[1], t.ne[2] * t.ne[3], t.f32);   // as Weights::load
     if (raw != GGML_TYPE_COUNT && t.n_dims >= 2) b = row_layout(raw, t.ne[0], t.ne[1], 1).bytes;
     else if (t.n_dims >= 2 && t.name.find("ssm_conv1d") == std::string::npos) b = pick_layout(t.type, t.ne[0], t.ne[1], t.ne[2] * t.ne[3]).bytes;
     else b = (size_t) t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3] * 4;
@@ -154,13 +154,29 @@ static FitPlan fit_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp,
     for (auto & t : f.tensors()) if (t.name.find(".ffn_gate_up_exps.weight") != std::string::npos) { has_merged_exps = true; break; }
     const bool use_ec = c0.qwen4 && !has_merged_exps && lo == 0 && hi == c0.n_layer && ts_rank < 0 && ecfg.enabled();
     size_t ec_exp_bytes = 0;
-    for (auto & t : f.tensors()) {
+    bool beside = false;
+    for (auto & original : f.tensors()) {
+        TensorInfo planned;
+        if (auto it = f.planned_type.find(original.name); it != f.planned_type.end()) {
+            planned = original;
+            planned.type = it->second;
+        }
+        const TensorInfo & t = planned.name.empty() ? original : planned;
         if (t.name == "token_embd.weight" && !tied) continue;
         if (t.name == "per_layer_token_embd.weight") continue;   // host mmap
         if (ts_rank > 0 && (t.name == "output.weight" || t.name == "token_embd.weight")) continue;   // the head: rank 0
         const int il = t.name.rfind("blk.", 0) == 0 ? std::stoi(t.name.substr(4)) : -1;
         if ((!load_mtp || !mtp_path.empty()) && il >= c.n_layer) continue;   // --mtp-file replaces a built-in head
         if (il >= 0 && il < c.n_layer ? (il < lo || il >= hi) : !head) continue;
+        // Account for the same padded ranks whether fitting before or after loading.
+        if (auto it = f.planned_beside.find(t.name); it != f.planned_beside.end()) {
+            p.weights += it->second;
+            beside = true;
+        }
+        if (auto it = f.low_rank.find(t.name); it != f.low_rank.end()) {
+            for (const auto & l : it->second) p.weights += (size_t) ((l.r + 3) / 4 * 4) * (l.K + l.N) * 2;
+            beside = true;
+        }
         if (ts_rank >= 0) {
             const TensorSlice s = ts_slice(c0, t);
             if (s.dim >= 0) {
@@ -179,6 +195,7 @@ static FitPlan fit_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp,
         if (is_routed_exp) ec_exp_bytes += card_mb;
         else p.weights += card_mb;
     }
+    if (beside) p.weights += 8 * MB;   // low-rank scratch, as adapter_stack_budget
     if (ec_exp_bytes > 0) {
         // Explicit pct/GB counts exact HBM2 expert slab; auto_fit reserves room for trunk/KV/scratch first.
         const double frac = (ecfg.pct >= 0.0 || ecfg.hbm_gb >= 0.0) ? exp_cache_fit_fraction(ec_exp_bytes, 0) : 0.0;

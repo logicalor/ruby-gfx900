@@ -5,6 +5,7 @@
 // We run the same chunks (state reset per chunk, BOS rule as perplexity) one token at a time and report llama.cpp's
 // statistics: mean KLD (+- err), median/p99/max, same-top-p, PPL of both, RMS of delta p.
 // NemoChonk: one card or G9_RSPLIT=0,1[,...] (unset: cards 0 and 1 when two are visible), G9_KV=f16|q8_0|rotor4, G9_NEMO_UB (--prefill's chunk).
+#include "adapter.h"
 #include "gguf_file.h"
 #include "config.h"
 #include "qwen35.h"
@@ -48,6 +49,10 @@ static int run(int argc, char ** argv) {
     GGUFFile f;
     f.open(argv[1]);
     ModelConfig mc = load_config(f);
+    const auto specs = adapter_stack_from_env();
+    check_adapter_stack_mode(specs);
+    if (specs.empty()) adapter_from_env(f);
+    else apply_adapter_stack(f, specs);
     const bool add_bos = f.get_int("tokenizer.ggml.add_bos_token", 0) != 0;
     const int bos = (int) f.get_int("tokenizer.ggml.bos_token_id", -1);
     std::unique_ptr<Qwen35> qm;

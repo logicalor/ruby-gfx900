@@ -80,6 +80,10 @@ set -- "$M" --host 0.0.0.0 --port "${PORT:-8080}" --mtp "${MTP:-auto}"
 case "${KV:-f16}" in f16|q8_0) ;; *) echo "ruby: KV=$KV is not f16 or q8_0; using f16" >&2 ;; esac
 [ -n "$SLOTS" ] && set -- "$@" --slots "$SLOTS"
 [ -n "$ALIAS" ] && set -- "$@" --alias "$ALIAS"
+if [ -n "$ADAPTER" ]; then
+    case "$ADAPTER" in off|/*) P="$ADAPTER" ;; *) P="/models/$ADAPTER" ;; esac
+    set -- "$@" --adapter "$P"
+fi
 if [ -n "$MMPROJ" ]; then
     case "$MMPROJ" in /*) P="$MMPROJ" ;; *) P="/models/$MMPROJ" ;; esac
     [ -f "$P" ] || { echo "ruby: $P not found" >&2; exit 1; }

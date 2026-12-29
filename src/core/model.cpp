@@ -12,7 +12,7 @@ static size_t align256(size_t n) { return (n + 255) & ~(size_t) 255; }
 V4Layout weight_layout(const TensorInfo & t) {
     V4Layout L = pick_layout(t.type, t.ne[0], t.ne[1], t.ne[2] * t.ne[3]);
     // GDN alpha / beta: raw bf16 / fp32 rows for the fused k_gdn_head (qwen35.hip; gdn_ab_raw in repack.h)
-    const ggml_type raw = gdn_ab_raw(t.type, t.name, t.ne[1], t.ne[2] * t.ne[3]);
+    const ggml_type raw = gdn_ab_raw(t.type, t.name, t.ne[1], t.ne[2] * t.ne[3], t.f32);
     if (raw != GGML_TYPE_COUNT) L = row_layout(raw, t.ne[0], t.ne[1], 1);
     return L;
 }
@@ -46,7 +46,7 @@ void Weights::load(const GGUFFile & f, const std::function<bool(const TensorInfo
             }
             if (it.cut.dim == 1 && it.cut.same) it.L.cut = it.keep.parts;   // n_parts, less when ranks share a part (rep)
             // fp32 rows of a GDN alpha / beta of another type (Q4_K, ...): dequantised by ggml at load (gdn_ab_raw)
-            const ggml_type raw = gdn_ab_raw(t.type, t.name, t.ne[1], t.ne[2] * t.ne[3]);
+            const ggml_type raw = gdn_ab_raw(t.type, t.name, t.ne[1], t.ne[2] * t.ne[3], t.f32);
             it.deq = raw != GGML_TYPE_COUNT && raw != t.type;
             it.bytes = it.L.bytes;
             if (!r11.empty() && r11.count(t.name)) {
@@ -140,7 +140,7 @@ std::string matrix_kernel_gap(const TensorInfo & t) {
     if (!v4_supported(t.type)) return "no kernel for " + ty + " matrices";
     if (n_mat > 1) return ggml_blck_size(t.type) > 1 ? "" : "no grouped expert kernel for " + ty + " experts";
     if (t.name == "output.weight" || t.name == "token_embd.weight") return "";
-    if (gdn_ab_raw(t.type, t.name, t.ne[1], n_mat) != GGML_TYPE_COUNT) return "";
+    if (gdn_ab_raw(t.type, t.name, t.ne[1], n_mat, t.f32) != GGML_TYPE_COUNT) return "";
     if (t.type == GGML_TYPE_Q8_0 && t.ne[1] <= 64) return "";   // pick_layout: raw rows for the fused GDN kernel
     return dq_supported(t.type) ? "" : "decode only: the prefill has no kernel for " + ty + " matrices";
 }

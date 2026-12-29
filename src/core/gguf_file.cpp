@@ -74,6 +74,20 @@ void GGUFFile::add_tensors(gguf_context * g, ggml_context * meta, size_t size, i
     }
 }
 
+// The fused GDN head reads alpha and beta in one type. A file, or an adapter that changes one of them, can store the two apart:
+// both are then loaded as fp32 rows.
+void GGUFFile::pair_types() {
+    for (auto & t : tensors_) {
+        const size_t p = t.name.find("ssm_alpha.weight");
+        if (p == std::string::npos) continue;
+        auto it = idx_.find(t.name.substr(0, p) + "ssm_beta.weight");
+        if (it == idx_.end()) continue;
+        TensorInfo & b = tensors_[it->second];
+        auto kind = [](ggml_type x) { return x == GGML_TYPE_Q8_0 ? 0 : x == GGML_TYPE_BF16 ? 1 : 2; };   // the rest is fp32 already
+        t.f32 = b.f32 = kind(t.type) != kind(b.type);
+    }
+}
+
 void GGUFFile::open(const std::string & path) {
     path_ = path;
     gguf_init_params ip = {/*no_alloc*/ true, &meta_};
@@ -82,6 +96,7 @@ void GGUFFile::open(const std::string & path) {
     arch_ = get_str("general.architecture");
     map_ = map_file(path, fd_, size_);
     add_tensors(g_, meta_, size_, 0, path);
+    pair_types();
     const int64_t ns = get_int("split.count", 1), no = get_int("split.no", 0);
     if (ns <= 1) return;
     // <stem>-00001-of-0000N.gguf (llama.cpp llama_split_path): the others are <stem>-0000k-of-0000N.gguf
@@ -111,6 +126,7 @@ void GGUFFile::open(const std::string & path) {
         extra_size_ += e.size;
         add_tensors(e.g, e.meta, e.size, k - 1, p);
     }
+    pair_types();
     if (gone.empty()) return;
     // only a Qwen4 n-gram table may be away from file 1 (the model looks for it: G9_PLE, QwenOptions::ple_path): exactly
     // one tensor missing by split.tensors.count, and no table among the tensors read
@@ -263,6 +279,34 @@ const TensorInfo & GGUFFile::at(const std::string & name) const {
         throw std::runtime_error("gguf: missing tensor " + name + " in " + path_ + (why.empty() ? "" : why + ")"));
     }
     return *t;
+}
+
+void GGUFFile::discard_pages(const TensorInfo & t) const {
+    // MADV_DONTNEED would zero anonymous pages holding an adapter replacement.
+    if (t.own) return;
+    if (t.file < 0 || (size_t) t.file > extra_.size()) return;
+    const size_t size = t.file ? extra_[t.file - 1].size : size_;
+    if (t.offset > size || t.nbytes > size - t.offset) return;
+    static const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) return;
+    // The mapping starts on a page boundary. Leave both partial pages alone.
+    const size_t skip = (page - t.offset % page) % page;
+    if (skip >= t.nbytes) return;
+    const size_t bytes = (t.nbytes - skip) / page * page;
+    if (bytes) (void) madvise(const_cast<uint8_t *>(data(t)) + skip, bytes, MADV_DONTNEED);
+}
+
+void GGUFFile::replace(const std::string & name, ggml_type type, std::vector<uint8_t> && bytes) {
+    auto it = idx_.find(name);
+    if (it == idx_.end()) throw std::runtime_error("gguf: no tensor " + name);
+    TensorInfo & t = tensors_[it->second];
+    if (bytes.size() != ggml_row_size(type, t.ne[0]) * (size_t) t.nrows()) throw std::runtime_error("gguf: wrong size for " + name);
+    std::vector<uint8_t> & v = own_[name];
+    v = std::move(bytes);
+    t.type = type;
+    t.nbytes = v.size();
+    t.own = v.data();
+    if (name.find("ssm_alpha.weight") != std::string::npos || name.find("ssm_beta.weight") != std::string::npos) pair_types();
 }
 
 } // namespace g9

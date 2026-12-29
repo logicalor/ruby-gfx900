@@ -5,6 +5,7 @@
 // Parity checks: --check-n (check passes of every width against decode(), bit for bit) with G9_LOGIT_HASH=1 (one hash of the decode() logits: Qwen,
 // NemoChonk, Muse Glimmer); --mtp with G9_MTP_VERIFY_CHECK=1 (Qwen: a hash of the logits of the real MTP check passes) or 2 (also runs a wrong
 // proposal before each of the first 4 passes and drops it: the hash must stay the one of 1).
+#include "adapter.h"
 #include "gguf_file.h"
 #include "config.h"
 #include "qwen35.h"
@@ -351,6 +352,7 @@ int main(int argc, char ** argv) {
     std::string prompt = "The capital of France is";
     bool chat = false, think = true, show = false;
     int n_gen = 128, n_ctx = 4096, mtp_d = -1;   // -1: not given (the head file's depth, else off); -2: --mtp auto
+    std::vector<AdapterSpec> adapter_specs;
     bool check_n = false, check_pf_ = false;
     float mtp_gap = -1;
     int draft_vocab = -1;
@@ -364,7 +366,10 @@ int main(int argc, char ** argv) {
     std::optional<std::string> tmpl, tmpl_file, tmpl_kwargs;   // --chat-template, --chat-template-file, --chat-template-kwargs
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
-        auto next = [&]() { return std::string(argv[++i]); };
+        auto next = [&]() {
+            if (i + 1 >= argc) { fprintf(stderr, "g9-gen: %s needs a value\n", a.c_str()); exit(1); }
+            return std::string(argv[++i]);
+        };
         if (a == "-p") prompt = next();
         else if (a == "-f") {   // the prompt from a file (long contexts: argv caps an argument at 128 KB)
             std::ifstream fp(next(), std::ios::binary);
@@ -389,6 +394,15 @@ int main(int argc, char ** argv) {
         else if (a == "--pp") pp = std::stoi(next());   // bench: prefill of pp random tokens (warm-up + 2 timed runs), then exit
         else if (a == "--kv") { kv_arg = next(); kv_q8 = kv_arg == "q8_0"; }   // KV cache type: f16 (default) or q8_0 (NemoChonk: rotor4 too)   // bench: start at KV depth N (zero rows), tg at depth
         else if (a == "--mtp-file") mtp_file = next();       // MTP head from another GGUF; "none": no auto-pickup (mtp_head.h)            // forward_n / commit vs decode(), logits bit for bit
+        else if (a == "--adapter") setenv("G9_ADAPTER", next().c_str(), 1);   // a LoRA GGUF, or off (adapter.h)
+        else if (a == "--adapter-scale") setenv("G9_ADAPTER_SCALE", next().c_str(), 1);
+        else if (a == "--lora" || a == "--lora-scaled") {
+            try {
+                const std::string path = next();
+                if (a == "--lora") adapter_specs.push_back(adapter_stack_spec(path));
+                else adapter_specs.push_back({path, adapter_stack_scale(next())});
+            } catch (const std::exception & e) { fprintf(stderr, "%s\n", e.what()); return 1; }
+        }
         else if (a == "--dflash") dflash = next();   // Qwen4, greedy: drafts from a DFlash2 GGUF (Muse Glimmer: as --dflash-file)
         else if (a == "--dflash-file") dflash = next();   // Muse Glimmer: DFlash-2 drafts (dflash-Muse-Glimmer-1.5-*.gguf)
         else if (a == "--dflash-n-max") dfl_n_max = std::stoi(next());   // Muse Glimmer: DFlash-2 drafts a pass at most (1 .. 15)
@@ -407,6 +421,8 @@ int main(int argc, char ** argv) {
     }
     std::unique_ptr<Text> txp;
     try {   // a flag wins over G9_CHAT_TEMPLATE_FILE, G9_CHAT_TEMPLATE and G9_CHAT_TEMPLATE_KWARGS, a file over a text
+        if (adapter_specs.empty()) adapter_specs = adapter_stack_from_env();
+        check_adapter_stack_mode(adapter_specs, !dflash.empty());
         const auto env = [](const char * k) { const char * v = getenv(k); return std::string(v ? v : ""); };
         if (tmpl_file) set_chat_template_override(*tmpl_file, true);
         else if (tmpl) set_chat_template_override(*tmpl);
@@ -431,7 +447,11 @@ int main(int argc, char ** argv) {
     }
 
     GGUFFile f;
-    f.open(argv[1]);
+    try {
+        f.open(argv[1]);
+        if (adapter_specs.empty()) adapter_from_env(f);
+        else apply_adapter_stack(f, adapter_specs);
+    } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
     ModelConfig mc = load_config(f);
     if (mc.arch == Arch::NEMOCHONK) {
         // --mtp D|auto: the MTP block's drafts (--mtp-file, or found next to the model) and copies from the context, as g9-server

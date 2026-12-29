@@ -49,7 +49,7 @@ V4Layout row_layout(ggml_type t, int64_t K, int64_t N, int64_t n_mat = 1);  // R
 // GDN alpha / beta (qwen35, N <= 64): the fused k_gdn_head reads q8_0 rows (pick_layout), bf16 rows as they are (the
 // GSQ files) or fp32 rows. Any other type (fine-tunes ship Q4_K, F32, ...) is uploaded as fp32 rows, dequantised by
 // ggml at load. Returns the raw row type, or GGML_TYPE_COUNT for pick_layout (other tensors, q8_0, G9_NO_FUSE).
-ggml_type gdn_ab_raw(ggml_type t, const std::string & name, int64_t N, int64_t n_mat);
+ggml_type gdn_ab_raw(ggml_type t, const std::string & name, int64_t N, int64_t n_mat, bool f32 = false);
 // ROW + R4 (ruby): a lossless repack of IQ3_XXS / IQ3_S rows into 4-bit codes. Both grids use 8 magnitudes, so a
 // weight is sign << 3 | magnitude index. A 256-weight super-block becomes 136 bytes laid out as IQ4_XS: d (fp16, as
 // in the GGUF), 2 zero bytes, 8 x 4-bit sub-block scales (sub-block c at bits 4c), then for sub-block c 16 bytes at

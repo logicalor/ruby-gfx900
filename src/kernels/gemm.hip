@@ -1496,6 +1496,127 @@ static void grow(DevBuf & b, size_t bytes, hipStream_t s) {
     b.alloc(bytes);
 }
 
+// LoRA beside the weights. A [r][K]; B in groups of four rows, [r / 4][N][4], r a multiple of 4: a lane reads 8 bytes at a time,
+// and the loads of several steps are in flight together (reading by twos and row by row took 3 to 4 times as long).
+typedef _Float16 lr_h4 __attribute__((ext_vector_type(4)));
+typedef float lr_f4 __attribute__((ext_vector_type(4)));
+typedef const __attribute__((address_space(4))) float * lr_cptr;   // the same for every lane: scalar loads
+
+// Two rows of A a group: the lanes' partial sums, then a tree of 16 x 16 (a fixed order).
+__global__ void k_lora_a(LowRankMul m, const float * __restrict__ x, float * __restrict__ ax) {
+    __shared__ float l[2][256];
+    const int tid = threadIdx.x, row = 2 * blockIdx.x, t = blockIdx.y, R = m.r0[m.n];
+    int j = 0;
+    while (row >= m.r0[j + 1]) ++j;   // r is a multiple of 4: both rows are pair j's
+    const int K4 = m.K / 4;
+    const lr_h4 * A0 = (const lr_h4 *) m.A[j] + (size_t) (row - m.r0[j]) * K4, * A1 = A0 + K4;
+    const lr_f4 * v = (const lr_f4 *) (x + (size_t) t * m.K);
+    lr_f4 s0 = 0.0f, s1 = 0.0f;
+#pragma unroll 6
+    for (int k = tid; k < K4; k += 256) {
+        const lr_f4 y = v[k];
+        s0 += __builtin_convertvector(A0[k], lr_f4) * y;
+        s1 += __builtin_convertvector(A1[k], lr_f4) * y;
+    }
+    float a[2] = {(s0.x + s0.y) + (s0.z + s0.w), (s1.x + s1.y) + (s1.z + s1.w)};
+    l[0][tid] = a[0]; l[1][tid] = a[1];
+    __syncthreads();
+    if (tid < 16)
+        for (int q = 0; q < 2; ++q) { float s = 0; for (int i = 0; i < 16; ++i) s += l[q][tid + 16 * i]; a[q] = s; }
+    __syncthreads();
+    if (tid < 16) { l[0][tid] = a[0]; l[1][tid] = a[1]; }
+    __syncthreads();
+    if (tid < 2) { float s = 0; for (int i = 0; i < 16; ++i) s += l[tid][i]; ax[(size_t) t * R + row + tid] = s; }
+}
+
+// sum over r of B[r][n] * y[r]
+__device__ __forceinline__ float lora_row(const void * B, int N, int n, int r, const float * y) {
+    const lr_h4 * b = (const lr_h4 *) B + n;
+    lr_cptr c = (lr_cptr) y;
+    float a = 0;
+#pragma unroll 12
+    for (int i = 0; i < r / 4; ++i) {
+        const lr_f4 w = __builtin_convertvector(b[(size_t) i * N], lr_f4);
+        a += w.x * c[4 * i] + w.y * c[4 * i + 1] + w.z * c[4 * i + 2] + w.w * c[4 * i + 3];
+    }
+    return a;
+}
+
+__global__ void k_lora_b(LowRankMul m, const float * __restrict__ ax) {
+    const int g = blockIdx.x, t = blockIdx.y;
+    int j = 0;
+    while (g >= m.g0[j + 1]) ++j;
+    const int N = m.N[j], n = (g - m.g0[j]) * 256 + threadIdx.x;
+    if (n >= N) return;
+    m.y[j][(size_t) t * N + n] += m.s[j] * lora_row(m.B[j], N, n, m.r0[j + 1] - m.r0[j], ax + (size_t) t * m.r0[m.n] + m.r0[j]);
+}
+
+// gate (pair 0) and up (pair 1) plus their LoRA, the SwiGLU, its fp32 (down's LoRA reads it) and its q8_1
+__global__ void k_lora_glu(LowRankMul m, const float * __restrict__ ax, float * __restrict__ h, block_q8_1 * __restrict__ q) {
+    const int t = blockIdx.y, N = m.N[0], n = blockIdx.x * 256 + threadIdx.x;
+    if (n >= N) return;   // N % 32 == 0: whole blocks
+    const float * y = ax + (size_t) t * m.r0[2];
+    const float g = m.y[0][(size_t) t * N + n] + m.s[0] * lora_row(m.B[0], N, n, m.r0[1], y);
+    const float u = m.y[1][(size_t) t * N + n] + m.s[1] * lora_row(m.B[1], N, n, m.r0[2] - m.r0[1], y + m.r0[1]);
+    const float x = (g / (1.0f + expf(-g))) * u;
+    h[(size_t) t * N + n] = x;
+    float amax = fabsf(x);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+    const float d = amax / 127.0f;
+    const int8_t c = amax == 0.0f ? 0 : roundf(x / d);
+    int sum = c;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
+    block_q8_1 * b = q + (size_t) t * (N / 32) + n / 32;
+    b->qs[n % 32] = c;
+    if (n % 32 == 0) b->ds = make_half2(d, d * sum);
+}
+
+// B's [r / 4][N][4] fp16 -> [r][N] fp32, for the GEMM
+__global__ void k_lora_b32(const __half * __restrict__ x, float * __restrict__ y, int N, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;
+    const int64_t g = i / 4 / N, c = i / 4 % N;
+    y[(g * 4 + i % 4) * N + c] = __half2float(x[i]);
+}
+
+void low_rank_glu(const LowRankMul & m, const float * x, float * ax, float * h, void * q8, int nt, hipStream_t s) {
+    low_rank_ax(m, x, ax, nt, s);
+    k_lora_glu<<<dim3((m.N[0] + 255) / 256, nt), 256, 0, s>>>(m, ax, h, (block_q8_1 *) q8);
+}
+
+void low_rank_ax(const LowRankMul & m, const float * x, float * ax, int nt, hipStream_t s) {
+    k_lora_a<<<dim3((m.r0[m.n] + 1) / 2, nt), 256, 0, s>>>(m, x, ax);
+}
+
+void low_rank_mv(const LowRankMul & m, const float * x, float * ax, int nt, hipStream_t s) {
+    low_rank_ax(m, x, ax, nt, s);
+    k_lora_b<<<dim3(m.g0[m.n], nt), 256, 0, s>>>(m, ax);
+}
+
+void Gemm::low_rank(const LowRankMul & m, const float * x, int nt) {
+    rocblas_handle h = (rocblas_handle) h_;
+    const int R = m.r0[m.n], K = m.K;
+    size_t nb = 0;
+    for (int j = 0; j < m.n; ++j) nb = std::max(nb, (size_t) m.N[j] * (m.r0[j + 1] - m.r0[j]));
+    grow(lra_, (size_t) R * K * 4, st_);
+    grow(lrb_, nb * 4, st_);
+    grow(lry_, (size_t) nt * R * 4, st_);
+    for (int j = 0; j < m.n; ++j) {
+        const int64_t n = (int64_t) (m.r0[j + 1] - m.r0[j]) * K;
+        k_h2f<<<(unsigned) ((n + 255) / 256), 256, 0, st_>>>((const __half *) m.A[j], K, lra_.as<float>() + (size_t) m.r0[j] * K, K, n);
+    }
+    const float one = 1.0f, zero = 0.0f;
+    G9_RB(rocblas_sgemm(h, rocblas_operation_transpose, rocblas_operation_none, R, nt, K, &one, lra_.as<float>(), K, x, K, &zero, lry_.as<float>(), R));
+    for (int j = 0; j < m.n; ++j) {
+        const int r = m.r0[j + 1] - m.r0[j], N = m.N[j];
+        const int64_t n = (int64_t) r * N;
+        k_lora_b32<<<(unsigned) ((n + 255) / 256), 256, 0, st_>>>((const __half *) m.B[j], lrb_.as<float>(), N, n);
+        G9_RB(rocblas_sgemm(h, rocblas_operation_none, rocblas_operation_none, N, nt, r, &m.s[j], lrb_.as<float>(), N, lry_.as<float>() + m.r0[j], R, &one, m.y[j], N));
+    }
+}
+
 size_t Gemm::Grp::bytes() const {
     const int64_t Nt = N(), K = w[0]->L.K;
     if (!i8) return (size_t) Nt * K * 2;

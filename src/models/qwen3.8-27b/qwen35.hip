@@ -2667,6 +2667,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             return far_stage(t) >= 0;
         }, true, cut, ts_rank_, (split_ || comm_ || use_exp_cache) ? std::set<std::string>{} : q4_r11_names(f, c), nullptr, comm_ ? comm_->n : 2);
     for (int s = 0; s < home_; ++s) { DevScope d(stages_[s]->dev); stages_[s]->w.load(f, is_mat, [&](const TensorInfo & t) { return far_stage(t) != s; }); }
+    if (!f.low_rank.empty()) lora_load(cut, far_stage);
     lm9_load(o.share);
     if (!o.share && !c.moe && !c.qwen4 && !rs_) {   // G9_MV_PK16 (a shared instance copies the layouts, the matrices are the same)
         pk16_load(f, w_, o);
@@ -3280,6 +3281,82 @@ void Qwen35::mvq(const DevMat & W, float * out) {
     mv_q8(W, 0, q8_.p, W.L.K / QK8, out, W.L.N, 1, st_);
 }
 
+void Qwen35::lora_load(const std::function<TensorSlice(const TensorInfo &)> & cut, const std::function<int(const TensorInfo &)> & far_stage) {
+    if (o_.share) lora_ = o_.share->lora_;
+    int rmax = 0;
+    for (auto & [name, slices] : f_.low_rank) for (const auto & l : slices) {
+        lora_passes_ = std::max(lora_passes_, slices.size());
+        rmax = std::max(rmax, (int) (l.r + 3) / 4 * 4);
+        if (o_.share) continue;
+        if (rs_) throw std::runtime_error("adapter: not with the row split (G9_RSPLIT) on this model; use one card, --cards or G9_TSPLIT");
+        const TensorInfo & t = f_.at(name);
+        const TensorSlice c = cut ? cut(t) : TensorSlice{};
+        // A and transposed B both keep complete rank rows. Cut the same
+        // columns within each row as the base tensor, including replicated KV.
+        auto keep = [&](const std::vector<uint16_t> & v, int64_t width, int dim) {
+            if (c.dim != dim) return v;
+            const auto part = slice_part(c, t.ne, ggml_blck_size(t.type), ts_rank_, comm_->n, t.name);
+            const int64_t ne[] = {width, l.r, 1, 1};
+            std::vector<uint16_t> out(v.size() / part.parts);
+            slice_copy({0, c.chunk}, part, ne, 1, sizeof(uint16_t), (const uint8_t *) v.data(), (uint8_t *) out.data());
+            return out;
+        };
+        auto A = keep(l.A, l.K, 0);
+        const auto B = keep(l.B, l.N, 1);
+        auto m = std::make_shared<LoraMat>();
+        // gemm.h's layout: r rounded up to a multiple of 4 with zero rows, B in groups of four rows
+        const int64_t r4 = (l.r + 3) / 4 * 4, K = (int64_t) A.size() / l.r, N = (int64_t) B.size() / l.r;
+        if (K % 4) throw std::runtime_error("adapter: row length not a multiple of 4 in " + name);
+        A.resize((size_t) (r4 * K), 0);
+        std::vector<uint16_t> B4((size_t) (r4 * N), 0);
+        for (int64_t i = 0; i < l.r; ++i)
+            for (int64_t n = 0; n < N; ++n) B4[(size_t) ((i / 4 * N + n) * 4 + i % 4)] = B[(size_t) (i * N + n)];
+        m->K = (int) K; m->N = (int) N; m->r = (int) r4; m->s = l.s;
+        const int s = far_stage(t);
+        DevScope d(s < 0 ? -1 : stages_[s]->dev);
+        m->A.alloc(A.size() * 2); m->B.alloc(B4.size() * 2);
+        G9_CK(hipMemcpy(m->A.p, A.data(), A.size() * 2, hipMemcpyHostToDevice));
+        G9_CK(hipMemcpy(m->B.p, B4.data(), B4.size() * 2, hipMemcpyHostToDevice));
+        lora_[name].push_back(std::move(m));
+    }
+    if (!rmax) return;
+    lora_ax_.resize(home_ + 1);
+    for (int s = 0; s <= home_; ++s) {
+        DevScope d(s == home_ ? -1 : stages_[s]->dev);
+        lora_ax_[s].alloc((size_t) NMAX * 4 * rmax * 4);
+    }
+}
+
+bool Qwen35::lora_mul(std::initializer_list<std::pair<std::string, float *>> mo, int64_t K, LowRankMul & m, size_t pass) const {
+    m = {};
+    if (lora_.empty()) return false;
+    m.K = (int) K;
+    for (auto & p : mo) {
+        const auto it = lora_.find(p.first);
+        if (it == lora_.end() || pass >= it->second.size()) continue;
+        const LoraMat & l = *it->second[pass];
+        if (l.K != K || m.n == 4) throw std::runtime_error("adapter: " + p.first + ": wrong input");
+        const int j = m.n++;
+        m.A[j] = l.A.p; m.B[j] = l.B.p; m.y[j] = p.second; m.s[j] = l.s; m.N[j] = l.N;
+        m.r0[j + 1] = m.r0[j] + l.r;
+        m.g0[j + 1] = m.g0[j] + (l.N + 255) / 256;
+    }
+    return m.n > 0;
+}
+
+void Qwen35::lora_add(std::initializer_list<std::pair<std::string, float *>> mo, const float * x, int64_t K, int nt) {
+    for (size_t pass = 0; pass < lora_passes_; ++pass) {
+        LowRankMul m;
+        if (!lora_mul(mo, K, m, pass)) break;
+        if (nt > mv_cols_ && gemm_) { gemm_->low_rank(m, x, nt); continue; }
+        for (int t = 0; t < nt; t += NMAX) {
+            LowRankMul c = m;
+            for (int j = 0; j < m.n; ++j) c.y[j] += (size_t) t * m.N[j];
+            low_rank_mv(c, x + (size_t) t * K, lora_ax_[stage_].as<float>(), std::min(NMAX, nt - t), st_);
+        }
+    }
+}
+
 void Qwen35::mvm(std::initializer_list<std::pair<std::string, float *>> mo, const float * x, int64_t K, int nt) {
     static const bool nofuse = getenv("G9_GEMM_NOFUSE") != nullptr;
     const DevMat * W[4]; float * out[4]; int n = 0;
@@ -3297,19 +3374,23 @@ void Qwen35::mvm(std::initializer_list<std::pair<std::string, float *>> mo, cons
             for (int i = 0; i < n; ++i) if (pk16_use(c_, o_, rs_, *W[i])) { pj[np++] = Pk16Job{W[i], out[i], W[i]->L.N}; pk[i] = true; }
         if (np) pk16_mv(pj, np, x, K, nt, st_);
         int i = 0;
-        for (auto & p : mo) { if (i >= 4 || !pk[i]) mv(p.first, x, K, p.second, nt); ++i; }
-        return;
-    }
-    gemm_->run_multi(W, n, x, K, out, nt);
+        for (auto & p : mo) { if (i >= 4 || !pk[i]) mv0(p.first, x, K, p.second, nt); ++i; }
+    } else gemm_->run_multi(W, n, x, K, out, nt);
+    if (lora_passes_) lora_add(mo, x, K, nt);
 }
 
 void Qwen35::mv(const std::string & name, const float * x, int64_t K, float * out, int nt) {
+    mv0(name, x, K, out, nt);
+    if (lora_passes_) lora_add({{name, out}}, x, K, nt);
+}
+
+void Qwen35::mv0(const std::string & name, const float * x, int64_t K, float * out, int nt) {
     if (rs_ && (name == "output.weight" || name == "token_embd.weight")) { rs_lm(x, out, nt); return; }
     if (ts_rank_ > 0 && (name == "output.weight" || name == "token_embd.weight")) return;
     const DevMat & W = M(name);
     if (W.L.K != K) throw std::runtime_error("qwen35: " + name + " K mismatch");
     if (nt > mv_cols_ && (!gemm_ || !dq_supported(W.L.type) || W.L.K % 32)) {   // no dequant for this type: matvecs, NMAX columns a launch
-        for (int r = 0; r < nt; r += NMAX) mv(name, x + (size_t) r * K, K, out + (size_t) r * W.L.N, std::min(NMAX, nt - r));
+        for (int r = 0; r < nt; r += NMAX) mv0(name, x + (size_t) r * K, K, out + (size_t) r * W.L.N, std::min(NMAX, nt - r));
         return;
     }
     if (nt > mv_cols_) {   // prefill chunk: fp16 dequant + rocBLAS
@@ -3717,6 +3798,21 @@ void Qwen35::ffn_dense(int il, int nt, const char * gate, const char * up, const
     const std::string gn = L(il, gate), un = L(il, up), dn = L(il, down);
     const DevMat & Wg = M(gn), & Wu = M(un);
     const int F = (int) Wu.L.N;
+    if (!lora_.empty() && (lora_.count(gn) || lora_.count(un) || lora_.count(dn))) {   // a LoRA beside them: the plain steps, one formula for any nt
+        LowRankMul m;
+        if (nt <= mv_cols_ && nt <= NMAX && F % 32 == 0 && M(dn).quant() && Wg.L.N == F && lora_passes_ == 1 && lora_mul({{gn, fg_.as<float>()}, {un, fu_.as<float>()}}, E, m) && m.n == 2) {
+            mv0(gn, xn_.as<float>(), E, fg_.as<float>(), nt);
+            mv0(un, xn_.as<float>(), E, fu_.as<float>(), nt);
+            low_rank_glu(m, xn_.as<float>(), lora_ax_[stage_].as<float>(), fh_.as<float>(), q8_.p, nt, st_);
+            q8_src_ = fh_.as<float>();
+            mv(dn, fh_.as<float>(), F, out, nt);
+            return;
+        }
+        mvm({{gn, fg_.as<float>()}, {un, fu_.as<float>()}}, xn_.as<float>(), E, nt);
+        k_silu_mul<<<(nt * F + 255) / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), fh_.as<float>(), nt * F);
+        mv(dn, fh_.as<float>(), F, out, nt);
+        return;
+    }
     if (nt == 1 && q8_src_ == xn_.as<float>() && mv_q8_glu(Wu, Wg, q8_.p, fh_.as<float>(), st_)) {   // gate + up + SWIGLU in one kernel
         mv(dn, fh_.as<float>(), F, out);
         return;

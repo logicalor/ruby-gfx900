@@ -434,6 +434,7 @@ docker run --rm -it \
 | [**MI25 250 W Unlock Kit**](mi25-kit/README.md) | `vega10_avfs_keep` DKMS module, `mi25-pptable-250w.sh`, 16 GiB ReBAR, thermal watchdog, and Docker script |
 | [**Multi-GPU Guide (2×–8× MI25)**](docs/multi-gpu.md) · [**Environment Reference**](docs/env.md) | 2/3/4/6/8-card recipes (`G9_RSPLIT`, `G9_TSPLIT`, `G9_SPLIT`, `--cards '0,1;2,3'`), hardware notes, and all `G9_*` env vars |
 | [**Architecture**](docs/architecture.md) · [**Server API**](docs/api.md) | Engine layout + OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, and Ollama endpoints |
+| [**LoRA adapters**](docs/adapters.md) | Load a Qwen GGUF or PEFT adapter, set scales and check memory before loading |
 | [**MTP Head**](docs/mtp-head.md) · [**Long Context (QSA + Host KV)**](docs/qwen4-long-context.md) | Separate 12-07 MTP head setup + how `G9_KV_HOST=1` scales to 196K–250K context |
 | [**Troubleshooting**](docs/troubleshooting.md) · [**FAQ**](docs/faq.md) | Common ROCm/Docker fixes, OCuLink/PCIe diagnostics, quant selection, and multi-GPU notes |
 

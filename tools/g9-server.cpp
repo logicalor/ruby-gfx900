@@ -45,6 +45,7 @@
 #include "chat.h"
 #include "g9-server-gauge.h"
 #include "common.h"
+#include "adapter.h"
 #include "gguf_file.h"
 #include "config.h"
 #include "qwen35.h"
@@ -415,6 +416,7 @@ static bool joint_on = false;  // the gap is a Qwen4 head file's: DraftStop in i
 // --dflash FILE (or G9_DFLASH), default off: a DFlash2 drafter GGUF for Qwen4-35B-A3B on one card (or --cards): up to 7 drafts
 // a pass beside the MTP head's; the verify is the same, so the text is too. Needs --mtp on.
 static std::string dflash_path;
+static std::vector<AdapterSpec> adapter_specs;
 // --edit-checkpoint (or G9_EDIT_CHECKPOINT=1), default off: a prompt's prefill also keeps a checkpoint 128 .. 255 tokens before
 // its end (CheckpointStore::prefill), so an edit to the last message re-prefills only the tail. It adds a prefill boundary,
 // which changes Qwen4's greedy output against an unsplit prefill; off, the prefill boundaries are the release's.
@@ -496,6 +498,8 @@ public:
         tx = std::make_unique<Text>(path);
         G9_CK(hipSetDevice(dev));   // the llama backend init leaves another card current when several are visible
         f_.open(path);
+        if (adapter_specs.empty()) adapter_from_env(f_);
+        else apply_adapter_stack(f_, adapter_specs);
         mc_ = load_config(f_);
         if (mc_.arch != Arch::QWEN35) throw std::runtime_error("g9-server: only qwen35 so far");
         if (n_slots < 1) n_slots = 1;
@@ -3650,6 +3654,15 @@ int main(int argc, char ** argv) {
         else if (a == "--mtp") { const std::string v = next(); mtp_d = v == "auto" ? -2 : std::stoi(v); }
         else if (a == "--mtp-gap") gap_arg = std::stof(next());
         else if (a == "--mtp-file") mtp_file = next();
+        else if (a == "--adapter") setenv("G9_ADAPTER", next().c_str(), 1);   // a LoRA GGUF, or off (adapter.h)
+        else if (a == "--adapter-scale") setenv("G9_ADAPTER_SCALE", next().c_str(), 1);
+        else if (a == "--lora" || a == "--lora-scaled") {
+            try {
+                const std::string path = next();
+                if (a == "--lora") adapter_specs.push_back(adapter_stack_spec(path));
+                else adapter_specs.push_back({path, adapter_stack_scale(next())});
+            } catch (const std::exception & e) { fprintf(stderr, "%s\n", e.what()); return 1; }
+        }
         else if (a == "--dflash") dflash_path = next();
         else if (a == "--dflash-file") dflash_path = next();   // Muse Glimmer: the DFlash-2 drafter (Qwen4: as --dflash)
         else if (a == "--dflash-n-max") dfl_n_max = std::stoi(next());   // Muse Glimmer: drafts a DFlash-2 cycle at most (1 .. 15)
@@ -3698,11 +3711,19 @@ int main(int argc, char ** argv) {
     int per = 1;                          // slots a replica
     int ink_dev = 0;                      // Inkling's card (ink_card)
     try {   // check the model fits before loading it; the default context shrinks to what fits
+        if (adapter_specs.empty()) adapter_specs = adapter_stack_from_env();
+        check_adapter_stack_mode(adapter_specs, !dflash_path.empty() || cards_arg.find(',') != std::string::npos);
         vram_limit_from_env();
         GGUFFile ff;
         ff.open(argv[1]);
         const ModelConfig mc = load_config(ff);
         arch = mc.arch;
+        if (const char * ad = getenv("G9_ADAPTER"); ad && *ad && strcmp(ad, "off") && arch != Arch::QWEN35)
+            throw std::runtime_error("--adapter: Qwen models only");
+        if (!adapter_specs.empty()) {
+            if (arch != Arch::QWEN35) throw std::runtime_error("lora: Qwen models only");
+            fit_extra = adapter_stack_budget(ff, adapter_specs);
+        } else if (arch == Arch::QWEN35) adapter_plan(ff);   // --adapter: counted in the fit, applied by the engine
         tool_checkpoint = arch == Arch::QWEN35 && !mc.qwen.moe && !mc.qwen.qwen4 &&
                           getenv("G9_TOOL_CHECKPOINT") && std::string(getenv("G9_TOOL_CHECKPOINT")) == "1";
         small_schema_room = arch == Arch::QWEN35 && !mc.qwen.moe && mc.qwen.n_embd == 2560 && mc.qwen.n_layer == 32;

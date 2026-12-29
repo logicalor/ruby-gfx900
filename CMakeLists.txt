@@ -55,7 +55,7 @@ add_subdirectory(third_party/llama.cpp EXCLUDE_FROM_ALL)
 set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
 
 # ---- our library ----
-set(G9_SOURCES src/core/gguf_file.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp)
+set(G9_SOURCES src/core/gguf_file.cpp src/core/adapter.cpp src/core/adapter_stack.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp)
 foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/core/exp_cache.hip src/core/comm_n.hip src/kernels/gemm.hip src/kernels/kv_rotor.hip src/core/model.cpp
           src/models/qwen3.8-27b/qwen35.hip src/models/qwen4-35b-a3b/dflash2.hip src/models/inkling-2-mini/inkling.hip src/models/flint/flint.hip
           src/models/nemochonk/nemochonk.hip
@@ -85,6 +85,7 @@ if (CMAKE_HIP_ARCHITECTURES STREQUAL "gfx900" OR CMAKE_HIP_ARCHITECTURES STREQUA
 endif()
 find_package(OpenMP REQUIRED)
 add_library(g9core STATIC ${G9_SOURCES})
+set_source_files_properties(src/core/adapter_stack.cpp PROPERTIES INCLUDE_DIRECTORIES "${LCPP}/vendor")
 target_include_directories(g9core PUBLIC src/core src/kernels src/models/qwen3.8-27b src/models/qwen4-35b-a3b src/models/inkling-2-mini src/models/flint src/models/nemochonk src/models/qwen3-embed src/models/muse-glimmer src/text ${LCPP}/ggml/include ${LCPP}/include ${LCPP}/common)
 target_include_directories(g9core PRIVATE ${LCPP}/ggml/src ${LCPP}/ggml/src/ggml-cuda)
 target_compile_definitions(g9core PRIVATE $<$<COMPILE_LANGUAGE:HIP>:GGML_USE_HIP>)
@@ -190,6 +191,12 @@ add_executable(g9-q4bool-test EXCLUDE_FROM_ALL tools/g9-q4bool-test.cpp src/text
 target_link_libraries(g9-q4bool-test PRIVATE llama-common)
 target_include_directories(g9-q4bool-test PRIVATE src/text)
 set_target_properties(g9-q4bool-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/adapter-stack.cpp)
+    add_executable(g9-adapter-stack-test EXCLUDE_FROM_ALL tests/adapter-stack.cpp)
+    target_include_directories(g9-adapter-stack-test PRIVATE ${LCPP}/vendor)
+    target_link_libraries(g9-adapter-stack-test PRIVATE g9core)
+    set_target_properties(g9-adapter-stack-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+endif()
 # CPU only: the Ollama / Anthropic request conversions and stream events of g9-server (tools/g9-api.h)
 add_executable(g9-api-test EXCLUDE_FROM_ALL tools/g9-api-test.cpp)
 target_link_libraries(g9-api-test PRIVATE llama-common)

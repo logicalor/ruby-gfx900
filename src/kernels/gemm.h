@@ -31,6 +31,21 @@ void mmqk_pk_items(const DevMat & W, const int * items, int n, const void * y, i
 // share 4, and a stream behind another one's kernels in the same queue waits for them.
 hipStream_t stream_own_queue(int n);
 
+// out[j][nt][N[j]] += s[j] * B[j] (A[j] x), n <= 4 LoRA pairs on the same x[nt][K]: A [r][K], B [r / 4][N][4], fp16,
+// r and K multiples of 4
+struct LowRankMul {
+    const void * A[4], * B[4];
+    float * y[4];
+    float s[4];
+    int N[4], r0[5], g0[5];          // r0: first row of pair j in the shared A x; g0: first group of 256 outputs
+    int n, K;
+};
+// decode: up to a few columns, each with the same arithmetic whatever nt is; ax: nt * r0[n] floats of scratch
+void low_rank_ax(const LowRankMul & m, const float * x, float * ax, int nt, hipStream_t s);   // its first half
+// gate (pair 0) and up (pair 1), same N: SwiGLU of y + LoRA into h (fp32) and q8 (q8_1); y is only read
+void low_rank_glu(const LowRankMul & m, const float * x, float * ax, float * h, void * q8, int nt, hipStream_t s);
+void low_rank_mv(const LowRankMul & m, const float * x, float * ax, int nt, hipStream_t s);
+
 class Gemm {
 public:
     explicit Gemm(hipStream_t s, bool own_queue = false);   // own_queue: the dequantising stream on a hardware queue of its own
@@ -40,6 +55,7 @@ public:
     // nw (<= 4) matrices of the same K on the same x: one GEMM over the concatenated weights; out[j] gets W[j]'s
     // [nt][N_j] (ld N_j). All types must be dq_supported.
     void run_multi(const DevMat * const * W, int nw, const float * x, int64_t ldx, float * const * out, int nt);
+    void low_rank(const LowRankMul & m, const float * x, int nt);   // a prefill chunk: fp32 GEMMs
     // W (the fp16 path's) on fp16 rows: out[nt][N] = x[nt][K] . W^T, both packed (x_trans: x is already [K][nt] for NT)
     void run_h(const DevMat & W, const void * x, void * out, int nt, bool x_trans = false);
     // nw (<= 4) matrices of the same K on packed fp16 rows x[nt][K] (or [K][nt] when x_trans): concatenated packed fp16 out[nt][sum N_j]
@@ -81,6 +97,7 @@ private:
     DevBuf xh_, oh_;               // fp16 activation / output scratch
     DevBuf aq_, as_, ap_, ao_;
     DevBuf part_;                  // int8 path: split-K partials [ks][T][N] (k_mmq)
+    DevBuf lra_, lrb_, lry_;       // low_rank: A and B in fp32, A x
     DevBuf qx_;                    // int8 path: activations (int8, scales, 16-sums)     // attention: q fp16, scores fp32, probabilities fp16, output fp32
     DevBuf qh_;                    // xjoin: this card's half of qx_
     DevBuf slot_[2];               // fp16 weights: prefetched (slot i & 1 for matmul i), or dequantised in place (slot 0)
